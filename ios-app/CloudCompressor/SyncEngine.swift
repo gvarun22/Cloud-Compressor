@@ -175,24 +175,31 @@ final class SyncEngine {
             defer { try? FileManager.default.removeItem(at: named) }
 
             let savedId = try await photo.saveVideoToLibrary(from: named)
-            if let savedId {
-                let usedCrf = job.crf ?? settings.crf
-                settings.markCompressed(savedId, crf: usedCrf)
-                // Hash the compressed copy so it's recognised even if evicted from local storage.
-                if let (_, res) = await photo.fetchAssetAndResource(localIdentifier: savedId),
-                   let compHash = try? await photo.contentHash(for: res) {
-                    settings.markProcessed(compHash, crf: usedCrf, filename: filename)
-                }
-                lastSyncResults.append(SyncedVideo(
-                    filename: filename,
-                    originalSizeBytes: job.originalSizeBytes,
-                    compressedSizeBytes: job.compressedSizeBytes,
-                    localIdentifier: savedId,
-                    savedAt: Date()
-                ))
-                if let data = try? JSONEncoder().encode(lastSyncResults) {
-                    UserDefaults.standard.set(data, forKey: "lastSyncResults")
-                }
+            // If save returned nil, the compressed copy is NOT in the library — likely an
+            // out-of-storage or iCloud-sync failure. Bail before any destructive step: do
+            // not delete the original, do not mark anything processed, do not acknowledge.
+            // The job stays 'ready' server-side and will be retried on the next sync.
+            guard let savedId else {
+                print("[SyncEngine] saveVideoToLibrary returned nil for job \(job.jobId) — original kept, will retry.")
+                return
+            }
+
+            let usedCrf = job.crf ?? settings.crf
+            settings.markCompressed(savedId, crf: usedCrf)
+            // Hash the compressed copy so it's recognised even if evicted from local storage.
+            if let (_, res) = await photo.fetchAssetAndResource(localIdentifier: savedId),
+               let compHash = try? await photo.contentHash(for: res) {
+                settings.markProcessed(compHash, crf: usedCrf, filename: filename)
+            }
+            lastSyncResults.append(SyncedVideo(
+                filename: filename,
+                originalSizeBytes: job.originalSizeBytes,
+                compressedSizeBytes: job.compressedSizeBytes,
+                localIdentifier: savedId,
+                savedAt: Date()
+            ))
+            if let data = try? JSONEncoder().encode(lastSyncResults) {
+                UserDefaults.standard.set(data, forKey: "lastSyncResults")
             }
 
             // Mark original's hash processed (guard if deletion fails — crf=0 means "skip always").
