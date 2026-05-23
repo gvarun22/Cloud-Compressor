@@ -15,6 +15,9 @@ class AzureService {
         config.sessionSendsLaunchEvents = true
         config.timeoutIntervalForRequest  = 3600   // 1 h — allows iOS to schedule the transfer after app suspension
         config.timeoutIntervalForResource = 86400  // 24 h — covers large files on slow connections
+        // Shared container so the AppIntent extension and the host app attach to the same
+        // background session and see each other's in-flight uploads.
+        config.sharedContainerIdentifier = Defaults.groupId
         return URLSession(configuration: config, delegate: UploadSessionDelegate.shared, delegateQueue: nil)
     }()
 

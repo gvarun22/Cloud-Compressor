@@ -22,7 +22,7 @@ final class SyncEngine {
     var uploadStates: [String: UploadState] = [:]     // contentHash → state
     var uploadFilenames: [String: String] = [:]       // contentHash → filename
     var lastSyncResults: [SyncedVideo] = {
-        guard let data = UserDefaults.standard.data(forKey: "lastSyncResults"),
+        guard let data = Defaults.shared.data(forKey: "lastSyncResults"),
               let saved = try? JSONDecoder().decode([SyncedVideo].self, from: data) else { return [] }
         return saved
     }()
@@ -199,7 +199,7 @@ final class SyncEngine {
                 savedAt: Date()
             ))
             if let data = try? JSONEncoder().encode(lastSyncResults) {
-                UserDefaults.standard.set(data, forKey: "lastSyncResults")
+                Defaults.shared.set(data, forKey: "lastSyncResults")
             }
 
             // Mark original's hash processed (guard if deletion fails — crf=0 means "skip always").

@@ -75,7 +75,7 @@ final class Settings {
     func markProcessedLocal(_ localId: String) {
         processedLocalIds.insert(localId)
         uploadQueue.removeAll { $0.localId == localId }
-        UserDefaults.standard.set(Array(processedLocalIds), forKey: "processedLocalIds")
+        Defaults.shared.set(Array(processedLocalIds), forKey: "processedLocalIds")
         persistQueue()
     }
 
@@ -92,7 +92,7 @@ final class Settings {
 
     func removeProcessedLocal(_ localId: String) {
         processedLocalIds.remove(localId)
-        UserDefaults.standard.set(Array(processedLocalIds), forKey: "processedLocalIds")
+        Defaults.shared.set(Array(processedLocalIds), forKey: "processedLocalIds")
     }
 
     func clearProcessed() {
@@ -101,29 +101,29 @@ final class Settings {
         compressedCrfs     = [:]
         uploadQueue        = []
         pendingHashPushes  = []
-        UserDefaults.standard.removeObject(forKey: "processedHashes")
-        UserDefaults.standard.removeObject(forKey: "processedPhotoIds")
-        UserDefaults.standard.removeObject(forKey: "processedLocalIds")
-        UserDefaults.standard.removeObject(forKey: "compressedCrfs")
-        UserDefaults.standard.removeObject(forKey: "uploadQueue")
+        Defaults.shared.removeObject(forKey: "processedHashes")
+        Defaults.shared.removeObject(forKey: "processedPhotoIds")
+        Defaults.shared.removeObject(forKey: "processedLocalIds")
+        Defaults.shared.removeObject(forKey: "compressedCrfs")
+        Defaults.shared.removeObject(forKey: "uploadQueue")
         Self.saveLastSyncedAt(nil)
     }
 
     private func persistProcessedHashes() {
         if let data = try? JSONEncoder().encode(processedHashes) {
-            UserDefaults.standard.set(data, forKey: "processedHashes")
+            Defaults.shared.set(data, forKey: "processedHashes")
         }
     }
 
     private func persistCompressedCrfs() {
         if let data = try? JSONEncoder().encode(compressedCrfs) {
-            UserDefaults.standard.set(data, forKey: "compressedCrfs")
+            Defaults.shared.set(data, forKey: "compressedCrfs")
         }
     }
 
     private func persistQueue() {
         if let data = try? JSONEncoder().encode(uploadQueue) {
-            UserDefaults.standard.set(data, forKey: "uploadQueue")
+            Defaults.shared.set(data, forKey: "uploadQueue")
         }
     }
 
@@ -154,7 +154,7 @@ final class Settings {
             let toRequeue = compressedCrfs.filter { $0.value != crf }.map { $0.key }
             guard !toRequeue.isEmpty else { return }
             toRequeue.forEach { processedLocalIds.remove($0) }
-            UserDefaults.standard.set(Array(processedLocalIds), forKey: "processedLocalIds")
+            Defaults.shared.set(Array(processedLocalIds), forKey: "processedLocalIds")
         }
     }
 
@@ -171,7 +171,7 @@ final class Settings {
     // MARK: - Init
 
     private init() {
-        let ud = UserDefaults.standard
+        let ud = Defaults.shared
         baseURL              = ud.string(forKey: "baseURL")          ?? "https://YOUR-FUNC.azurewebsites.net/api"
         functionKey          = ud.string(forKey: "functionKey")      ?? ""
         autoSyncOnOpen       = ud.object(forKey: "autoSyncOnOpen")   == nil ? true : ud.bool(forKey: "autoSyncOnOpen")
@@ -238,7 +238,7 @@ final class Settings {
     }
 
     private func set(_ key: String, _ value: some Any) {
-        UserDefaults.standard.set(value, forKey: key)
+        Defaults.shared.set(value, forKey: key)
     }
 
     // MARK: - Keychain helpers
@@ -290,8 +290,8 @@ final class Settings {
            let stored = String(data: data, encoding: .utf8) {
             return stored
         }
-        let generated = UserDefaults.standard.string(forKey: "deviceId") ?? UUID().uuidString
-        UserDefaults.standard.removeObject(forKey: "deviceId")
+        let generated = Defaults.shared.string(forKey: "deviceId") ?? UUID().uuidString
+        Defaults.shared.removeObject(forKey: "deviceId")
         let add: [CFString: Any] = [
             kSecClass:          kSecClassGenericPassword,
             kSecAttrAccount:    account,

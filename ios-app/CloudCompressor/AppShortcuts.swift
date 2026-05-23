@@ -13,15 +13,19 @@ struct UploadBatchIntent: AppIntent {
         "Start uploading the next batch of videos for compression. Batch size and concurrency are taken from Settings."
     )
 
-    // Opens the app so the intent runs in-process with full access to Settings,
-    // SyncEngine, photo library, and the background URLSession. The user can navigate
-    // away immediately; uploads continue in the background URLSession after suspension.
-    // Caveat: requires the phone to be unlocked when the automation fires.
-    static var openAppWhenRun: Bool = true
+    // Runs in the AppIntents extension process — does not foreground the app and does
+    // not require unlocking the phone. State is shared with the host app via the
+    // App Group UserDefaults suite (see Defaults.swift).
+    static var openAppWhenRun: Bool = false
+    static var authenticationPolicy: IntentAuthenticationPolicy = .alwaysAllowed
 
     @MainActor
     func perform() async throws -> some IntentResult & ProvidesDialog {
+        // Fire-and-forget: start the upload Task, let it register transfers with the
+        // background URLSession, then return. iOS continues the URLSession transfers
+        // even after the extension process exits.
         SyncEngine.shared.startUploadBatch()
+        try? await Task.sleep(for: .seconds(20))
         return .result(dialog: "Upload batch started.")
     }
 }
@@ -32,12 +36,14 @@ struct SyncNowIntent: AppIntent {
         "Download completed compressions, then start uploading the next batch."
     )
 
-    static var openAppWhenRun: Bool = true
+    static var openAppWhenRun: Bool = false
+    static var authenticationPolicy: IntentAuthenticationPolicy = .alwaysAllowed
 
     @MainActor
     func perform() async throws -> some IntentResult & ProvidesDialog {
         await SyncEngine.shared.downloadOnly()
         SyncEngine.shared.startUploadBatch()
+        try? await Task.sleep(for: .seconds(20))
         return .result(dialog: "Sync started.")
     }
 }
