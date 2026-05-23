@@ -82,4 +82,13 @@ struct ProcessedHashEntry: Codable {
     let crf: Int            // 0 = original video (uploaded and deleted); >0 = compressed copy at this CRF
     let processedAt: String // ISO8601 UTC e.g. "2026-05-11T09:00:00Z"
     let filename: String?
+    // When set, the server also records {deviceId, localId → thumbprint} in the
+    // DeviceVideoMap table so the device can skip re-hashing on next reinstall.
+    let deviceId: String?
+    let localId: String?
+}
+
+struct DeviceMapEntry: Codable {
+    let hash: String
+    let crf: Int
 }

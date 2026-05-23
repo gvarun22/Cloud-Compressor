@@ -81,8 +81,68 @@ final class SyncEngine {
         // would run uploadPhase against an empty processedHashes dict and re-upload
         // everything.
         await pullRemoteHashes()
+        // Then scrub the queue against the now-current processedHashes. uploadPhase
+        // only walks maxUploadsPerSync items per run, so without this proactive pass
+        // a queue full of already-processed items takes many batches to drain.
+        await purgeQueueAgainstProcessed()
         await uploadPhase()
         if case .running = status { status = .completed(Date()) }
+    }
+
+    // MARK: - Queue scrub
+    // Walks every item in the queue (operating on a snapshot to survive mid-iteration
+    // removals) and drops anything whose hash is already in processedHashes. Bandwidth
+    // cost: ~4 MB per iCloud-only item (the contentHash read). Fast and free for
+    // locally-cached files.
+    private func purgeQueueAgainstProcessed() async {
+        let snapshot = settings.uploadQueue
+        guard !snapshot.isEmpty else { return }
+        status = .running("Checking \(snapshot.count) queued video(s) against processed history…")
+
+        // Server-side cache: localId → known hash. Avoids the 4 MB iCloud read for
+        // anything the server has seen before on this device (originals from prior
+        // uploads, compressed copies from prior downloads). Survives reinstalls because
+        // it lives on Azure, not in UserDefaults.
+        let deviceMap: [String: DeviceMapEntry] = (try? await azure.getDeviceMap(
+            deviceId: settings.deviceId)) ?? [:]
+        if !deviceMap.isEmpty {
+            print("[SyncEngine] Pulled \(deviceMap.count) localId→hash mapping(s) from server cache.")
+        }
+
+        var removed       = 0
+        var cacheHits     = 0
+        var hashesFetched = 0
+        for item in snapshot {
+            guard !Task.isCancelled else { break }
+
+            // Server-side localId sanitisation: '/' and '\' replaced with '_'.
+            let cacheKey = item.localId.replacingOccurrences(of: "/", with: "_")
+                                       .replacingOccurrences(of: "\\", with: "_")
+            if let cached = deviceMap[cacheKey] {
+                cacheHits += 1
+                if let storedCrf = settings.processedHashes[cached.hash],
+                   storedCrf == 0 || storedCrf == settings.crf {
+                    settings.markProcessedLocal(item.localId)
+                    removed += 1
+                }
+                continue   // cache hit — known hash, no need to fetch bytes
+            }
+
+            // Cache miss: fall back to hashing (4 MB iCloud read for evicted files).
+            guard let (_, resource) = await photo.fetchAssetAndResource(localIdentifier: item.localId) else {
+                settings.markProcessedLocal(item.localId)
+                removed += 1
+                continue
+            }
+            guard let hash = try? await photo.contentHash(for: resource) else { continue }
+            hashesFetched += 1
+            if let storedCrf = settings.processedHashes[hash],
+               storedCrf == 0 || storedCrf == settings.crf {
+                settings.markProcessedLocal(item.localId)
+                removed += 1
+            }
+        }
+        print("[SyncEngine] Queue purge: removed \(removed) of \(snapshot.count); cache hits=\(cacheHits), bytes-hashed=\(hashesFetched).")
     }
 
     // MARK: - Remote hash sync
@@ -149,7 +209,7 @@ final class SyncEngine {
                 settings.markProcessedLocal(localId)
             }
             if let photoId = job.photoId, !photoId.isEmpty {
-                settings.markProcessed(photoId, crf: 0)
+                settings.markProcessed(photoId, crf: 0, localId: job.localId)
             }
             try? await azure.acknowledgeJob(jobId: job.jobId)
         }
@@ -198,7 +258,7 @@ final class SyncEngine {
             // Hash the compressed copy so it's recognised even if evicted from local storage.
             if let (_, res) = await photo.fetchAssetAndResource(localIdentifier: savedId),
                let compHash = try? await photo.contentHash(for: res) {
-                settings.markProcessed(compHash, crf: usedCrf, filename: filename)
+                settings.markProcessed(compHash, crf: usedCrf, filename: filename, localId: savedId)
             }
             lastSyncResults.append(SyncedVideo(
                 filename: filename,
@@ -213,7 +273,7 @@ final class SyncEngine {
 
             // Mark original's hash processed (guard if deletion fails — crf=0 means "skip always").
             if let photoId = job.photoId, !photoId.isEmpty {
-                settings.markProcessed(photoId, crf: 0, filename: filename)
+                settings.markProcessed(photoId, crf: 0, filename: filename, localId: job.localId)
             }
             if let localId = job.localId, !localId.isEmpty {
                 settings.markProcessedLocal(localId)
@@ -247,13 +307,14 @@ final class SyncEngine {
         do { activeLocks = Set(try await azure.getActivePhotoIds()) }
         catch { activeLocks = [] }
 
-        // Walk queue front-to-back (largest first), filling the batch.
-        // Each candidate needs a hash — but only for the few items we actually upload.
+        // Walk a SNAPSHOT of the queue front-to-back. Iterating settings.uploadQueue
+        // directly is unsafe because markProcessedLocal removes items, which shifts
+        // the array indices and silently skips items.
         var toUpload: [(localId: String, filename: String, hash: String)] = []
-        var idx = 0
-        while toUpload.count < settings.maxUploadsPerSync, idx < settings.uploadQueue.count {
+        let queueSnapshot = settings.uploadQueue
+        for item in queueSnapshot {
             guard !Task.isCancelled else { break }
-            let item = settings.uploadQueue[idx]; idx += 1
+            if toUpload.count >= settings.maxUploadsPerSync { break }
 
             guard let (asset, resource) = await photo.fetchAssetAndResource(localIdentifier: item.localId) else {
                 settings.markProcessedLocal(item.localId)   // gone from library

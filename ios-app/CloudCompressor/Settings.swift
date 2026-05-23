@@ -48,14 +48,16 @@ final class Settings {
     // Accumulated entries waiting to be pushed to the remote hash store.
     private(set) var pendingHashPushes: [ProcessedHashEntry] = []
 
-    func markProcessed(_ hash: String, crf: Int = 0, filename: String? = nil) {
+    func markProcessed(_ hash: String, crf: Int = 0, filename: String? = nil, localId: String? = nil) {
         processedHashes[hash] = crf
         persistProcessedHashes()
         pendingHashPushes.append(ProcessedHashEntry(
             thumbprint:  hash,
             crf:         crf,
             processedAt: Self.iso8601.string(from: Date()),
-            filename:    filename
+            filename:    filename,
+            deviceId:    localId != nil ? deviceId : nil,
+            localId:     localId
         ))
     }
 

@@ -76,6 +76,20 @@ class AzureService {
         return try JSONDecoder().decode([ProcessedHashEntry].self, from: data)
     }
 
+    // Returns this device's known localId → hash mappings, populated from BOTH
+    // DeviceVideoMap (recent uploads + compressed copies) and CompressionJobs (legacy
+    // uploads). Used by purgeQueueAgainstProcessed to skip the 4 MB hash read for
+    // localIds the server already knows about.
+    func getDeviceMap(deviceId: String) async throws -> [String: DeviceMapEntry] {
+        var comps = URLComponents(string: "\(Settings.shared.baseURL)/Sync-Device-Map")!
+        comps.queryItems = [URLQueryItem(name: "deviceId", value: deviceId)]
+        var req = URLRequest(url: comps.url!)
+        authHeaders.forEach { req.setValue($1, forHTTPHeaderField: $0) }
+        let (data, response) = try await URLSession.shared.data(for: req)
+        try assertOK(response)
+        return try JSONDecoder().decode([String: DeviceMapEntry].self, from: data)
+    }
+
     func pushProcessedHashes(_ entries: [ProcessedHashEntry]) async throws {
         var req = URLRequest(url: URL(string: "\(Settings.shared.baseURL)/Sync-Processed")!)
         req.httpMethod = "POST"
