@@ -86,6 +86,16 @@ struct ProcessedHashEntry: Codable {
     // DeviceVideoMap table so the device can skip re-hashing on next reinstall.
     let deviceId: String?
     let localId: String?
+
+    init(thumbprint: String, crf: Int, processedAt: String,
+         filename: String? = nil, deviceId: String? = nil, localId: String? = nil) {
+        self.thumbprint  = thumbprint
+        self.crf         = crf
+        self.processedAt = processedAt
+        self.filename    = filename
+        self.deviceId    = deviceId
+        self.localId     = localId
+    }
 }
 
 struct DeviceMapEntry: Codable {
