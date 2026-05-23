@@ -76,6 +76,11 @@ final class SyncEngine {
         guard !isRunning else { return }
         uploadStates = [:]
         uploadFilenames = [:]
+        // Pull the latest remote hashes before doing dedup — otherwise a fresh install
+        // (or a launch via the AppIntent that bypasses the ContentView .task block)
+        // would run uploadPhase against an empty processedHashes dict and re-upload
+        // everything.
+        await pullRemoteHashes()
         await uploadPhase()
         if case .running = status { status = .completed(Date()) }
     }
@@ -83,7 +88,11 @@ final class SyncEngine {
     // MARK: - Remote hash sync
 
     private func pullRemoteHashes() async {
-        let since = Settings.loadLastSyncedAt()
+        // Keychain survives app reinstall but UserDefaults does not. After a reinstall
+        // lastSyncedAt is stale relative to an empty processedHashes — a delta pull
+        // would miss every hash older than that timestamp. Force a full pull whenever
+        // the local store is empty.
+        let since = settings.processedHashes.isEmpty ? nil : Settings.loadLastSyncedAt()
         do {
             let entries = try await azure.pullProcessedHashes(since: since)
             if !entries.isEmpty { settings.mergeRemoteHashes(entries) }
