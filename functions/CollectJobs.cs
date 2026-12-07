@@ -99,7 +99,7 @@ public class CollectJobs(BlobServiceClient blobService, TableServiceClient table
                 var reason = aci == null        ? "ACI not found"
                            : timedOut           ? $"timed out after {ageMinutes:F0}min"
                            :                      $"exit code {exitCode}";
-                await HandleFailure(job, aci, reason, log);
+                await HandleFailure(job, aci, reason, log, skipped: exitCode == 20);
             }
             else
                 log.LogInformation("Job {jobId} still running ({age:F1}min).", jobId, ageMinutes);
@@ -117,8 +117,17 @@ public class CollectJobs(BlobServiceClient blobService, TableServiceClient table
             if (!await outputBlob.ExistsAsync())
                 throw new Exception("Output blob missing — curl upload may have failed");
 
-            var outputSize = (await outputBlob.GetPropertiesAsync()).Value.ContentLength;
+            var properties = (await outputBlob.GetPropertiesAsync()).Value;
+            var outputSize = properties.ContentLength;
             if (outputSize == 0) throw new Exception("Output blob is empty");
+            var metadata = properties.Metadata;
+            if (!metadata.TryGetValue("validationversion", out var version) || version != "1" ||
+                !metadata.TryGetValue("colormode", out var mode) || mode is not ("sdr" or "pq" or "hlg") ||
+                !metadata.TryGetValue("sha256", out var sha256) || sha256.Length != 64 || !sha256.All(Uri.IsHexDigit))
+            {
+                await HandleFailure(job, aci, "Encoder output has no valid validation record", log);
+                return;
+            }
 
             var originalSize = job.GetInt64("originalSizeBytes") ?? 0L;
             log.LogInformation("Output blob: {size} bytes (original: {orig} bytes)",
@@ -162,6 +171,9 @@ public class CollectJobs(BlobServiceClient blobService, TableServiceClient table
                 ["status"]              = "ready",
                 ["outputBlobName"]      = blobName,
                 ["compressedSizeBytes"] = outputSize,
+                ["outputSha256"]        = sha256,
+                ["colorMode"]           = mode,
+                ["validationVersion"]   = 1,
                 ["completedAt"]         = DateTimeOffset.UtcNow.ToString("o")
             };
             await _table.UpdateEntityAsync(update, ETag.All, TableUpdateMode.Merge);
@@ -175,7 +187,8 @@ public class CollectJobs(BlobServiceClient blobService, TableServiceClient table
         }
     }
 
-    private async Task HandleFailure(TableEntity job, ContainerGroupResource? aci, string reason, ILogger log)
+    private async Task HandleFailure(TableEntity job, ContainerGroupResource? aci, string reason, ILogger log,
+                                     bool skipped = false)
     {
         var jobId   = job.RowKey;
         var photoId = job.GetString("photoId");
@@ -183,6 +196,23 @@ public class CollectJobs(BlobServiceClient blobService, TableServiceClient table
 
         if (aci != null)
         {
+            try
+            {
+                var logs = await aci.GetContainerLogsAsync("ffmpeg", tail: 25);
+                // Only forward our stage-specific diagnostics, not tool output or source metadata.
+                var diagnostic = logs.Value.Content?.Split('\n')
+                    .LastOrDefault(line => line.StartsWith("Encoder failed: ") ||
+                                           line.StartsWith("Encoder skipped: "))?.TrimEnd();
+                if (!string.IsNullOrEmpty(diagnostic))
+                {
+                    reason = diagnostic;
+                    log.LogWarning("Job {jobId}: {diagnostic}", jobId, diagnostic);
+                }
+            }
+            catch (RequestFailedException ex)
+            {
+                log.LogWarning("Could not retrieve encoder log for job {jobId}: {status}", jobId, ex.Status);
+            }
             try { await aci.DeleteAsync(WaitUntil.Started); } catch { }
         }
 
@@ -201,8 +231,8 @@ public class CollectJobs(BlobServiceClient blobService, TableServiceClient table
                 priorFailures++;
         }
 
-        var finalStatus = priorFailures >= 2 ? "permanent_failure" : "failed";
-        if (finalStatus == "permanent_failure")
+        var finalStatus = skipped || priorFailures >= 2 ? "permanent_failure" : "failed";
+        if (priorFailures >= 2)
             log.LogWarning("Job {jobId}: 3rd failure for photoId {photoId} — marking permanent_failure.",
                 jobId, photoId);
 

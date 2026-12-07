@@ -39,7 +39,10 @@ class AzureService {
 
     func getCompletedJobs() async throws -> [CompletedJob] {
         var comps = URLComponents(string: "\(Settings.shared.baseURL)/Get-CompletedJobs")!
-        comps.queryItems = [URLQueryItem(name: "deviceId", value: Settings.shared.deviceId)]
+        comps.queryItems = [
+            URLQueryItem(name: "deviceId", value: Settings.shared.deviceId),
+            URLQueryItem(name: "validationVersion", value: "1")
+        ]
         var req = URLRequest(url: comps.url!)
         authHeaders.forEach { req.setValue($1, forHTTPHeaderField: $0) }
         let (data, response) = try await URLSession.shared.data(for: req)

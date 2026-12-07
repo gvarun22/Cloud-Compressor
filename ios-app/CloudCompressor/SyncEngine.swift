@@ -1,4 +1,5 @@
 import BackgroundTasks
+import CryptoKit
 import Photos
 
 // MARK: - State types
@@ -230,7 +231,18 @@ final class SyncEngine {
     private func downloadAndSave(_ job: CompletedJob) async {
         guard let urlString = job.downloadUrl, let downloadURL = URL(string: urlString) else { return }
         do {
-            let (tempURL, _) = try await URLSession.shared.download(from: downloadURL)
+            let (tempURL, response) = try await URLSession.shared.download(from: downloadURL)
+            defer { try? FileManager.default.removeItem(at: tempURL) }
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                throw URLError(.badServerResponse)
+            }
+            if let expectedHash = job.outputSha256 {
+                let actualHash = try await Self.fileSHA256(tempURL)
+                guard actualHash == expectedHash else {
+                    print("[SyncEngine] Download checksum mismatch for job \(job.jobId) — original kept.")
+                    return
+                }
+            }
 
             // Use original filename so Photos stores it correctly.
             // Sanitise in case originalName contains path separators.
@@ -275,15 +287,35 @@ final class SyncEngine {
             if let photoId = job.photoId, !photoId.isEmpty {
                 settings.markProcessed(photoId, crf: 0, filename: filename, localId: job.localId)
             }
-            if let localId = job.localId, !localId.isEmpty {
+            if job.outputSha256 != nil, let localId = job.localId, !localId.isEmpty {
                 settings.markProcessedLocal(localId)
-                await photo.deleteAsset(localIdentifier: localId)
+                if let expectedHash = job.photoId, !expectedHash.isEmpty,
+                   let (_, resource) = await photo.fetchAssetAndResource(localIdentifier: localId),
+                   let actualHash = try? await photo.contentHash(for: resource), actualHash == expectedHash {
+                    do {
+                        try await photo.deleteAsset(localIdentifier: localId)
+                    } catch {
+                        print("[SyncEngine] Replacement imported, but original deletion failed for job \(job.jobId): \(error)")
+                    }
+                } else {
+                    print("[SyncEngine] Replacement imported, but could not verify the original for job \(job.jobId) — original kept.")
+                }
             }
 
             try await azure.acknowledgeJob(jobId: job.jobId)
         } catch {
             print("[SyncEngine] Download failed for job \(job.jobId): \(error)")
         }
+    }
+
+    private nonisolated static func fileSHA256(_ url: URL) async throws -> String {
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        var digest = SHA256()
+        while let chunk = try file.read(upToCount: 1024 * 1024), !chunk.isEmpty {
+            digest.update(data: chunk)
+        }
+        return digest.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     // MARK: - Upload phase

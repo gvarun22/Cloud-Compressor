@@ -3,7 +3,10 @@
     One-time Azure infrastructure setup for the Cloud Compressor pipeline.
 .DESCRIPTION
     Deploys Bicep template, assigns RBAC roles to the Function App managed identity,
-    and stores the storage account key in Key Vault.
+    builds the validated encoder image, and stores the storage account key in Key Vault.
+    For an existing deployment, build the image from the repository root with
+    az acr build --registry <registry-name> --image encoder:validated-v1 .\docker
+    before deploying the updated Functions and iOS app.
 .PARAMETER SubscriptionId
     Azure subscription ID to deploy into.
 .PARAMETER Location
@@ -48,7 +51,7 @@ if (-not (Get-Command bicep -ErrorAction SilentlyContinue)) {
     Write-Error "Bicep CLI not found. Install it with:`n  winget install -e --id Microsoft.Bicep`nor:`n  az bicep install"
 }
 
-# Pre-flight: Azure CLI required (for az acr import)
+# Pre-flight: Azure CLI required (for az acr build)
 if (-not (Get-Command az -ErrorAction SilentlyContinue)) {
     Write-Error "Azure CLI not found. Install it with:`n  winget install -e --id Microsoft.AzureCLI"
 }
@@ -194,17 +197,14 @@ $secret = ConvertTo-SecureString $storageKey -AsPlainText -Force
 Set-AzKeyVaultSecret -VaultName $kvName -Name 'storage-account-key' -SecretValue $secret | Out-Null
 Write-Host "  Key stored as secret 'storage-account-key'"
 
-# --- Import ffmpeg image into ACR (bypasses Docker Hub rate limits on Azure IPs) ---
-Write-Host "Importing ffmpeg image into ACR '$acrName'..."
-az acr import `
-    --name $acrName `
-    --source docker.io/jrottenberg/ffmpeg:4.4-alpine `
-    --image ffmpeg:4.4-alpine `
-    --force 2>&1 | Write-Host
+# --- Build the encoder image used by Start-Encoding ---
+Write-Host "Building validated encoder in ACR '$acrName'..."
+$encoderContext = Join-Path $PSScriptRoot '..\docker'
+az acr build --registry $acrName --image encoder:validated-v1 $encoderContext
 if ($LASTEXITCODE -ne 0) {
-    Write-Error "az acr import failed with exit code $LASTEXITCODE"
+    Write-Error "az acr build failed with exit code $LASTEXITCODE"
 }
-Write-Host "  Image imported: $acrName.azurecr.io/ffmpeg:4.4-alpine"
+Write-Host "  Image built: $acrName.azurecr.io/encoder:validated-v1"
 
 # --- Store ACR admin credentials in Key Vault (needed for ACI image pull) ---
 Write-Host "Storing ACR credentials in Key Vault..."

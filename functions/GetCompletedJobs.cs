@@ -20,6 +20,7 @@ public class GetCompletedJobs(BlobServiceClient blobService, TableServiceClient 
             DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddHours(24))).Value;
 
         var deviceId    = req.Query["deviceId"].ToString();
+        var validatesDownloads = req.Query["validationVersion"].ToString() == "1";
         var baseFilter  = "PartitionKey eq 'jobs' and status eq 'ready'";
         var deviceFilter = string.IsNullOrEmpty(deviceId)
             ? baseFilter
@@ -39,6 +40,12 @@ public class GetCompletedJobs(BlobServiceClient blobService, TableServiceClient 
 
         foreach (var job in readyJobs)
         {
+            // Withhold deletion IDs for HDR, legacy encodes, and clients without download validation.
+            var sha256 = job.GetInt32("validationVersion") == 1 ? job.GetString("outputSha256") : null;
+            var originalSize = job.GetInt64("originalSizeBytes") ?? 0L;
+            var compressedSize = job.GetInt64("compressedSizeBytes") ?? 0L;
+            var canReplaceOriginal = validatesDownloads && sha256 != null && job.GetString("colorMode") == "sdr" &&
+                                     compressedSize > 0 && compressedSize < originalSize;
             var blobName   = job.GetString("outputBlobName")!;
             var outputBlob = blobService.GetBlobContainerClient("output").GetBlobClient(blobName);
 
@@ -59,10 +66,11 @@ public class GetCompletedJobs(BlobServiceClient blobService, TableServiceClient 
                 jobId               = job.RowKey,
                 downloadUrl         = downloadUrl.ToString(),
                 photoId             = job.GetString("photoId"),
-                localId             = job.GetString("localId"),
+                localId             = canReplaceOriginal ? job.GetString("localId") : null,
+                outputSha256        = sha256,
                 originalName        = job.GetString("originalName"),
-                originalSizeBytes   = job.GetInt64("originalSizeBytes") ?? 0L,
-                compressedSizeBytes = job.GetInt64("compressedSizeBytes") ?? 0L,
+                originalSizeBytes   = originalSize,
+                compressedSizeBytes = compressedSize,
                 completedAt         = job.GetString("completedAt"),
                 crf                 = job.GetInt32("crf") ?? 24
             });
@@ -110,7 +118,7 @@ public class GetCompletedJobs(BlobServiceClient blobService, TableServiceClient 
         }
 
         // Return permanent_failure jobs so iOS can permanently skip files that have failed
-        // encoding 3+ times (likely an unsupported codec or corrupt source).
+        // encoding 3+ times or that the encoder intentionally skipped.
         var permFailFilter = string.IsNullOrEmpty(deviceId)
             ? "PartitionKey eq 'jobs' and status eq 'permanent_failure'"
             : $"PartitionKey eq 'jobs' and status eq 'permanent_failure' and deviceId eq '{deviceId}'";

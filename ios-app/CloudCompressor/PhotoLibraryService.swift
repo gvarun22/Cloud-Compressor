@@ -160,14 +160,17 @@ class PhotoLibraryService {
 
     // MARK: - Delete original
 
-    func deleteAsset(localIdentifier: String) async {
+    func deleteAsset(localIdentifier: String) async throws {
         let result: PHFetchResult<PHAsset> = await withCheckedContinuation { cont in
             DispatchQueue.global(qos: .userInitiated).async {
                 cont.resume(returning: PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil))
             }
         }
-        guard result.count > 0 else { return }
-        try? await PHPhotoLibrary.shared().performChanges {
+        guard let asset = result.firstObject else { return }
+        guard !PHAssetResource.assetResources(for: asset).contains(where: { $0.type == .adjustmentData }) else {
+            throw ExportError.assetHasEdits
+        }
+        try await PHPhotoLibrary.shared().performChanges {
             PHAssetChangeRequest.deleteAssets(result)
         }
     }
@@ -184,11 +187,12 @@ class PhotoLibraryService {
     }
 
     enum ExportError: LocalizedError {
-        case assetNotFound, noVideoResource
+        case assetNotFound, noVideoResource, assetHasEdits
         var errorDescription: String? {
             switch self {
             case .assetNotFound:   return "Could not find video in photo library."
             case .noVideoResource: return "No video resource found for this asset."
+            case .assetHasEdits:   return "Original has Photos edits and was kept."
             }
         }
     }

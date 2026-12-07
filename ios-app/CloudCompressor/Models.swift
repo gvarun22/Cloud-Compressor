@@ -11,6 +11,7 @@ struct CompletedJob: Codable, Identifiable {
     let compressedSizeBytes: Int64
     let completedAt: String?
     let crf: Int?
+    let outputSha256: String?
 
     var id: String { jobId }
 

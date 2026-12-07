@@ -85,32 +85,15 @@ public class StartEncoding(
                 { Sas = outputSas.ToSasQueryParameters(delegationKey, _saName) }.ToUri();
 
             var aciName   = $"aci-{jobId}";
-            // Pipeline: FFmpeg re-encodes video/audio; MP4Box grafts the Apple mebx timed metadata
-            // track (lens model, GPS) which FFmpeg's MOV muxer cannot write; exiftool copies the
-            // Keys/ilst atoms (camera model, creation time) and stamps the encode marker.
-            // All tools are pre-installed in the custom encoder image — no runtime apk installs.
-            //
-            // Color metadata: libx265 does not copy color primaries/transfer/matrix from the input
-            // automatically — it emits 'unspecified' and players guess wrong, causing washed-out
-            // colors. We ffprobe the actual values from the source and pass them explicitly.
-            var ffmpegCmd = $"curl -sf -o /tmp/input.{ext} '{inputSasUrl}' && " +
+            var ffmpegCmd = $"curl -fsS -o /tmp/input.{ext} '{inputSasUrl}' && " +
                 $"mkdir -p /tmp/output && " +
-                $"CP=$(ffprobe -v error -select_streams v:0 -show_entries stream=color_primaries -of csv=p=0 /tmp/input.{ext} 2>/dev/null); " +
-                $"CT=$(ffprobe -v error -select_streams v:0 -show_entries stream=color_transfer  -of csv=p=0 /tmp/input.{ext} 2>/dev/null); " +
-                $"CS=$(ffprobe -v error -select_streams v:0 -show_entries stream=color_space     -of csv=p=0 /tmp/input.{ext} 2>/dev/null); " +
-                $"ffmpeg -y -i /tmp/input.{ext} " +
-                $"-map 0:v:0 -map 0:a " +
-                $"-c:v libx265 -crf {crf} -preset veryfast -tag:v hvc1 " +
-                $"-pix_fmt yuv420p10le " +
-                $"-x265-params hdr-opt=1 " +
-                $"${{CP:+-color_primaries $CP}} ${{CT:+-color_trc $CT}} ${{CS:+-colorspace $CS}} " +
-                $"-c:a copy " +
-                $"/tmp/output/{blobName} && " +
-                $"(MP4Box -add /tmp/output/{blobName} -add /tmp/input.{ext}#3 -out /tmp/output/{blobName}.merged 2>/dev/null && mv /tmp/output/{blobName}.merged /tmp/output/{blobName} || rm -f /tmp/output/{blobName}.merged) && " +
-                $"exiftool -overwrite_original -TagsFromFile /tmp/input.{ext} '-QuickTime:all>QuickTime:all' /tmp/output/{blobName} && " +
-                $"exiftool -overwrite_original \"-Comment=cloudcompressor:v1:crf{crf}:$(date -u +%Y-%m-%dT%H:%M:%SZ)\" /tmp/output/{blobName} && " +
-                $"curl -sf -X PUT " +
+                $"python3 /usr/local/bin/encode.py /tmp/input.{ext} /tmp/output/{blobName} {crf} && " +
+                $"read -r colorMode sha256 < /tmp/output/{jobId}.validation && " +
+                $"curl -fsS -X PUT " +
                 $"-H 'x-ms-blob-type: BlockBlob' " +
+                $"-H 'x-ms-meta-validationversion: 1' " +
+                $"-H \"x-ms-meta-colormode: $colorMode\" " +
+                $"-H \"x-ms-meta-sha256: $sha256\" " +
                 $"-H 'Content-Type: application/octet-stream' " +
                 $"--upload-file /tmp/output/{blobName} '{outputSasUrl}'";
 
@@ -119,7 +102,7 @@ public class StartEncoding(
                 [
                     new ContainerInstanceContainer(
                         "ffmpeg",
-                        $"{_acrServer}/encoder:latest",
+                        $"{_acrServer}/encoder:validated-v1",
                         new ContainerResourceRequirements(
                             new ContainerResourceRequestsContent(1.5, 1.0)))
                     {
