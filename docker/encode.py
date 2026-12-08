@@ -43,35 +43,34 @@ def single_video(info):
 
 
 def color_mode(path, video):
-    # Older ffprobe builds may trace Dolby Vision configuration boxes without
-    # exposing them as structured stream side data.
-    dolby_tags = ("dvh1", "dvhe", "dva1", "dvav", "dav1")
-    if (video["codec_name"] in ("hevc", "h264", "av1") or
-            video.get("codec_tag_string") in dolby_tags):
-        trace = subprocess.run(
-            ["ffprobe", "-v", "trace", "-show_entries", "format=format_name", str(path)],
-            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-            text=True, encoding="utf-8", errors="replace",
-        ).stderr
-        if (video.get("codec_tag_string") in dolby_tags
-                or re.search(r"type:'(?:dvcC|dvvC|dvwC)'", trace)
-                or any("dovi" in item.get("side_data_type", "").lower()
-                       or "dolby vision" in item.get("side_data_type", "").lower()
-                       for item in video.get("side_data_list", []))):
-            raise SkipSource("Dolby Vision is not supported; keeping the original")
-
     transfer = video.get("color_transfer")
     if transfer in ("smpte2084", "arib-std-b67"):
         if video.get("color_primaries") != "bt2020":
             raise SkipSource("Unsupported HDR color signaling; keeping the original")
         return "pq" if transfer == "smpte2084" else "hlg"
+
     if transfer in (None, "unknown", "unspecified"):
-        if (video["codec_name"] in ("hevc", "av1") or video.get("color_primaries") == "bt2020"
-                or video.get("pix_fmt") in ("yuv420p10le", "yuv420p10be")):
-            raise SkipSource("Ambiguous HDR/SDR signaling; keeping the original")
-    elif transfer not in ("bt709", "smpte170m", "bt470m", "gamma22", "gamma28",
-                          "smpte240m", "iec61966-2-1", "iec61966-2-4", "bt1361e",
-                          "bt2020-10", "bt2020-12"):
+        # Only skip Dolby Vision streams that lack an HLG/PQ base layer (e.g. Profile 5 IPTPQc2),
+        # since re-encoding those without a Dolby Vision pipeline corrupts colors.
+        dolby_tags = ("dvh1", "dvhe", "dva1", "dvav", "dav1")
+        if (video["codec_name"] in ("hevc", "h264", "av1") or
+                video.get("codec_tag_string") in dolby_tags):
+            trace = subprocess.run(
+                ["ffprobe", "-v", "trace", "-show_entries", "format=format_name", str(path)],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                text=True, encoding="utf-8", errors="replace",
+            ).stderr
+            if (video.get("codec_tag_string") in dolby_tags
+                    or re.search(r"type:'(?:dvcC|dvvC|dvwC)'", trace)
+                    or any("dovi" in item.get("side_data_type", "").lower()
+                           or "dolby vision" in item.get("side_data_type", "").lower()
+                           for item in video.get("side_data_list", []))):
+                raise SkipSource("Dolby Vision without an HLG/PQ base layer is not supported; keeping the original")
+        return "sdr"
+
+    if transfer not in ("bt709", "smpte170m", "bt470m", "gamma22", "gamma28",
+                        "smpte240m", "iec61966-2-1", "iec61966-2-4", "bt1361e",
+                        "bt2020-10", "bt2020-12"):
         raise SkipSource("Unsupported transfer characteristic; keeping the original")
     return "sdr"
 

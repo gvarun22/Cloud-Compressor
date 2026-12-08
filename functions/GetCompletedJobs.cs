@@ -40,11 +40,13 @@ public class GetCompletedJobs(BlobServiceClient blobService, TableServiceClient 
 
         foreach (var job in readyJobs)
         {
-            // Withhold deletion IDs for HDR, legacy encodes, and clients without download validation.
+            // Withhold deletion IDs for legacy encodes and clients without download validation.
             var sha256 = job.GetInt32("validationVersion") == 1 ? job.GetString("outputSha256") : null;
+            var colorMode = job.GetString("colorMode");
             var originalSize = job.GetInt64("originalSizeBytes") ?? 0L;
             var compressedSize = job.GetInt64("compressedSizeBytes") ?? 0L;
-            var canReplaceOriginal = validatesDownloads && sha256 != null && job.GetString("colorMode") == "sdr" &&
+            var canReplaceOriginal = validatesDownloads && sha256 != null &&
+                                     colorMode is "sdr" or "pq" or "hlg" &&
                                      compressedSize > 0 && compressedSize < originalSize;
             var blobName   = job.GetString("outputBlobName")!;
             var outputBlob = blobService.GetBlobContainerClient("output").GetBlobClient(blobName);
