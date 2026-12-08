@@ -81,6 +81,35 @@ class EncoderValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "container duration"):
             encode.validate(source, Path("output.mov"), output, {}, "marker")
 
+    def test_unwritable_apple_key_is_ignored_but_timezone_date_is_enforced(self):
+        video = {"codec_type": "video", "width": 1280, "height": 720}
+        info = {"format": {"duration": "5.00"}, "streams": [video]}
+        original_tags = {
+            "Keys:CreationDate": "2026:11:21 18:30:00+05:30",
+            "Keys:Full-frame-rate-playback-intent": 1,
+        }
+        preserved_tags = {
+            "Keys:CreationDate": "2026:11:21 18:30:00+05:30",
+            "QuickTime:Comment": "cloudcompressor:v1:crf22:2026-12-08T00:00:00Z",
+        }
+        with patch("encode.tags", return_value=preserved_tags), patch("encode.run"):
+            encode.validate(info, Path("output.mov"), info, original_tags,
+                            "cloudcompressor:v1:crf22:2026-12-08T00:00:00Z")
+
+        lost_tz_tags = {
+            "Keys:CreationDate": "2026:11:21 13:00:00",
+            "QuickTime:Comment": "cloudcompressor:v1:crf22:2026-12-08T00:00:00Z",
+        }
+        with patch("encode.tags", return_value=lost_tz_tags), patch("encode.run"):
+            with self.assertRaisesRegex(ValueError, "Keys:CreationDate"):
+                encode.validate(info, Path("output.mov"), info, original_tags,
+                                "cloudcompressor:v1:crf22:2026-12-08T00:00:00Z")
+
+    def test_track_signature_matches_payload_hashes_regardless_of_muxer_timing(self):
+        with patch("encode.run", return_value='{"packets": [{"data_hash": "SHA256:aaa"}, {"data_hash": "SHA256:bbb"}]}'):
+            sig = encode.track_signature(Path("output.mov"), {"index": 2})
+        self.assertEqual(sig, ["SHA256:aaa", "SHA256:bbb"])
+
 
 if __name__ == "__main__":
     unittest.main()

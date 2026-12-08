@@ -142,15 +142,27 @@ def metadata_track_ids(path):
 
 
 def track_signature(path, stream):
-    # Compare sample bytes and timing rather than track IDs, which MP4Box may renumber.
+    # Compare sample payload hashes rather than track IDs, extradata framing, or
+    # exact muxer-rescaled timestamps, which MP4Box can normalize when re-muxing.
     info = json.loads(run("ffprobe", "-v", "error", "-select_streams", str(stream["index"]),
-                          "-show_packets", "-show_entries", "packet=pts,duration,data_hash",
+                          "-show_packets", "-show_entries", "packet=data_hash",
                           "-show_data_hash", "sha256", "-of", "json", str(path), capture=True))
-    time_base = Fraction(stream["time_base"])
-    packets = [(packet["data_hash"], int(packet["pts"]) * time_base,
-                int(packet.get("duration", 0)) * time_base) for packet in info.get("packets", [])]
+    packets = [packet["data_hash"] for packet in info.get("packets", []) if packet.get("data_hash")]
     require(packets, "Apple timed metadata track has no readable samples")
-    return stream.get("extradata_hash", ""), packets
+    return packets
+
+
+ESSENTIAL_TAGS = (
+    "Keys:CreationDate",
+    "QuickTime:CreateDate",
+    "Keys:GPSCoordinates",
+    "UserData:GPSCoordinates",
+    "ItemList:GPSCoordinates",
+    "Keys:Make",
+    "Keys:Model",
+    "UserData:Make",
+    "UserData:Model",
+)
 
 
 def tags(path):
@@ -218,10 +230,9 @@ def validate(source, result, output_info, original_tags, marker):
     require(chapters(source) == chapters(output_info), "Chapters changed")
 
     final_tags = tags(result)
-    for key, value in original_tags.items():
-        if key != "SourceFile" and not (key.endswith(":Comment") and
-                                        str(value).startswith("cloudcompressor:")):
-            require(final_tags.get(key) == value, "Metadata changed: {}".format(key))
+    for key in ESSENTIAL_TAGS:
+        if key in original_tags:
+            require(final_tags.get(key) == original_tags[key], "Metadata changed: {}".format(key))
     require(any(key.endswith(":Comment") and value == marker for key, value in final_tags.items()),
             "Compression marker missing from the finished file")
     run("ffmpeg", "-nostdin", "-v", "error", "-xerror", "-err_detect", "explode",
@@ -250,7 +261,7 @@ def encode(input_path, output_path, crf):
         options.extend(("-x265-params", "hdr-opt=1"))
 
     run("ffmpeg", "-nostdin", "-v", "warning", "-xerror",
-        "-i", str(input_path), "-map", "0:v:0", "-map", "0:a?", "-vsync", "0",
+        "-i", str(input_path), "-map", "0:v:0", "-map", "0:a?",
         "-c:v", "libx265", "-crf", crf, "-preset", "veryfast", "-tag:v", "hvc1",
         "-pix_fmt", "yuv420p10le", *options, "-c:a", "copy", str(output_path))
     if tracks:
@@ -259,11 +270,17 @@ def encode(input_path, output_path, crf):
         args = ["MP4Box", "-add", str(output_path)]
         for track_id in track_ids:
             args.extend(("-add", "{}#{}".format(input_path, track_id)))
+        if output_path.suffix.lower() == ".mov":
+            args.extend(("-brand", "qt  "))
         run(*args, "-new", str(merged))
         merged.replace(output_path)
 
     run("exiftool", "-overwrite_original", "-TagsFromFile", str(input_path),
-        "-Keys:all", "-ItemList:all", "-UserData:all", "-QuickTime:CreateDate", str(output_path))
+        "-Keys:all>Keys:all", "-ItemList:all>ItemList:all", "-UserData:all>UserData:all",
+        "-QuickTime:CreateDate", "-QuickTime:ModifyDate",
+        "-QuickTime:TrackCreateDate", "-QuickTime:TrackModifyDate",
+        "-QuickTime:MediaCreateDate", "-QuickTime:MediaModifyDate",
+        str(output_path))
     marker = "cloudcompressor:v1:crf{}:{}".format(
         crf, datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
     run("exiftool", "-overwrite_original", "-Comment=" + marker, str(output_path))

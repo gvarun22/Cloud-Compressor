@@ -178,15 +178,23 @@ class PhotoLibraryService {
     // MARK: - Save to library
 
     func saveVideoToLibrary(from url: URL, preservingMetadataFrom original: PHAsset? = nil) async throws -> String? {
-        // Photos may contain date/location corrections that aren't in the exported file.
-        // Copy the absolute capture date; applying a timezone offset would change the instant.
-        let creationDate = original?.creationDate
+        // Photos derives display timezone (e.g. +05:30 IST) from the file's Keys:CreationDate
+        // and location. Setting req.creationDate with a bare Date can override that timezone
+        // with the device's current timezone, so only set it when the file lacks a matching
+        // creationDate (e.g. user manually adjusted the date in Photos).
+        let originalDate = original?.creationDate
+        let fileDate = try? await AVURLAsset(url: url).load(.creationDate)?.load(.dateValue)
+        let shouldOverrideDate: Bool = {
+            guard let originalDate else { return false }
+            guard let fileDate else { return true }
+            return abs(fileDate.timeIntervalSince(originalDate)) > 60
+        }()
         let location = original?.location
         var localIdentifier: String?
         try await PHPhotoLibrary.shared().performChanges {
             let req = PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url)
-            if let creationDate {
-                req?.creationDate = creationDate
+            if shouldOverrideDate, let originalDate {
+                req?.creationDate = originalDate
             }
             if let location {
                 req?.location = location
