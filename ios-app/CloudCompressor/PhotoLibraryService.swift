@@ -177,10 +177,20 @@ class PhotoLibraryService {
 
     // MARK: - Save to library
 
-    func saveVideoToLibrary(from url: URL) async throws -> String? {
+    func saveVideoToLibrary(from url: URL, preservingMetadataFrom original: PHAsset? = nil) async throws -> String? {
+        // Photos may contain date/location corrections that aren't in the exported file.
+        // Copy the absolute capture date; applying a timezone offset would change the instant.
+        let creationDate = original?.creationDate
+        let location = original?.location
         var localIdentifier: String?
         try await PHPhotoLibrary.shared().performChanges {
             let req = PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url)
+            if let creationDate {
+                req?.creationDate = creationDate
+            }
+            if let location {
+                req?.location = location
+            }
             localIdentifier = req?.placeholderForCreatedAsset?.localIdentifier
         }
         return localIdentifier

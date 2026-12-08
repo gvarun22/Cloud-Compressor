@@ -28,15 +28,27 @@ public class GetCompletedJobs(BlobServiceClient blobService, TableServiceClient 
 
         var results = new List<object>();
 
+        // Filter expired output before device fallback; stale rows must not hide
+        // downloadable jobs uploaded under a previous signing context.
+        async Task<List<TableEntity>> FindDownloadable(string filter)
+        {
+            var available = new List<TableEntity>();
+            await foreach (var job in _table.QueryAsync<TableEntity>(filter: filter))
+            {
+                var name = job.GetString("outputBlobName");
+                if (!string.IsNullOrEmpty(name) &&
+                    (await blobService.GetBlobContainerClient("output").GetBlobClient(name).ExistsAsync()).Value)
+                    available.Add(job);
+            }
+            return available;
+        }
+
         // Try device-scoped query first; fall back to all ready jobs if nothing matches.
         // This handles signing-context mismatches (Xcode debug vs AltStore vs App Store)
         // where the same physical device may upload under different deviceIds.
-        var readyJobs = new List<TableEntity>();
-        await foreach (var job in _table.QueryAsync<TableEntity>(filter: deviceFilter))
-            readyJobs.Add(job);
+        var readyJobs = await FindDownloadable(deviceFilter);
         if (readyJobs.Count == 0 && !string.IsNullOrEmpty(deviceId))
-            await foreach (var job in _table.QueryAsync<TableEntity>(filter: baseFilter))
-                readyJobs.Add(job);
+            readyJobs = await FindDownloadable(baseFilter);
 
         foreach (var job in readyJobs)
         {

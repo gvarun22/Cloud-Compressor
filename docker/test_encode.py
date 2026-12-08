@@ -1,4 +1,7 @@
 import unittest
+import struct
+import tempfile
+import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
@@ -29,6 +32,40 @@ class EncoderValidationTests(unittest.TestCase):
         metadata = {"codec_tag_string": "mebx", "index": 3, "id": "0x12"}
         source = {"streams": [{"codec_tag_string": "mp4a", "index": 2, "id": "0x3"}, metadata]}
         self.assertEqual(encode.mebx(source), [metadata])
+
+    def test_metadata_ids_without_ffprobe_id_and_nonsequential_ids(self):
+        def box(kind, payload):
+            return struct.pack(">I4s", len(payload) + 8, kind) + payload
+
+        def track(track_id, version, sample):
+            header = bytes([version, 0, 0, 0]) + bytes(16 if version else 8)
+            header += struct.pack(">I", track_id)
+            stsd = box(b"stsd", bytes(4) + struct.pack(">I", 1) + box(sample, bytes(8)))
+            return box(b"trak", box(b"tkhd", header) +
+                       box(b"mdia", box(b"minf", box(b"stbl", stsd))))
+
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "input.mov"
+            source.write_bytes(box(b"mdat", bytes(32)) + box(b"moov",
+                track(1, 0, b"hvc1") + track(18, 0, b"mebx") + track(42, 1, b"mebx")))
+            self.assertEqual(encode.metadata_track_ids(source), [18, 42])
+
+    def test_malformed_media_box_fails_without_guessing_track_id(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "input.mov"
+            source.write_bytes(struct.pack(">I4s", 999, b"moov"))
+            with self.assertRaisesRegex(ValueError, "Invalid ISO media box size"):
+                encode.metadata_track_ids(source)
+
+    def test_tool_failure_includes_bounded_stderr_without_download_url(self):
+        def failure(*args, **kwargs):
+            kwargs["stderr"].write(b"Unsupported codec at https://storage.example/input?sig=secret\n")
+            raise subprocess.CalledProcessError(1, args[0])
+
+        with patch("encode.subprocess.run", side_effect=failure):
+            with self.assertRaisesRegex(ValueError, "Unsupported codec at \[URL\]") as error:
+                encode.run("ffmpeg", "-i", "input.mov")
+            self.assertNotIn("secret", str(error.exception))
 
     def test_dropped_audio_fails_validation_even_with_matching_duration(self):
         source = {"format": {"duration": "10.00"},

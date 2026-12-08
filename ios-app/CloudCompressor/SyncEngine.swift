@@ -222,25 +222,36 @@ final class SyncEngine {
 
         lastSyncResults = []  // clear only when new downloads are actually starting
         status = .running("Downloading \(readyJobs.count) job(s)…")
+        var failures: [String] = []
         for job in readyJobs {
             guard !Task.isCancelled else { break }
-            await downloadAndSave(job)
+            do {
+                try await downloadAndSave(job)
+            } catch {
+                failures.append("\(job.originalName ?? job.jobId): \(error.localizedDescription)")
+                print("[SyncEngine] Download failed for job \(job.jobId): \(error)")
+            }
+        }
+        if !failures.isEmpty {
+            status = .failed("\(failures.count) of \(readyJobs.count) download(s) failed. \(failures[0])")
         }
     }
 
-    private func downloadAndSave(_ job: CompletedJob) async {
-        guard let urlString = job.downloadUrl, let downloadURL = URL(string: urlString) else { return }
+    private func downloadAndSave(_ job: CompletedJob) async throws {
+        guard let urlString = job.downloadUrl, let downloadURL = URL(string: urlString),
+              downloadURL.scheme == "https", downloadURL.host != nil else {
+            throw DownloadError.invalidURL
+        }
         do {
             let (tempURL, response) = try await URLSession.shared.download(from: downloadURL)
             defer { try? FileManager.default.removeItem(at: tempURL) }
             guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-                throw URLError(.badServerResponse)
+                throw AzureService.AzureError.httpError((response as? HTTPURLResponse)?.statusCode ?? -1)
             }
             if let expectedHash = job.outputSha256 {
                 let actualHash = try await Self.fileSHA256(tempURL)
                 guard actualHash == expectedHash else {
-                    print("[SyncEngine] Download checksum mismatch for job \(job.jobId) — original kept.")
-                    return
+                    throw DownloadError.checksumMismatch
                 }
             }
 
@@ -255,14 +266,25 @@ final class SyncEngine {
             try FileManager.default.moveItem(at: tempURL, to: named)
             defer { try? FileManager.default.removeItem(at: named) }
 
-            let savedId = try await photo.saveVideoToLibrary(from: named)
+            // Verify the local source before copying its Photos metadata. A job can
+            // arrive through the server's cross-device fallback, so localId alone
+            // must not associate a replacement with an unrelated asset.
+            var originalAsset: PHAsset?
+            if let localId = job.localId, !localId.isEmpty,
+               let expectedHash = job.photoId, !expectedHash.isEmpty,
+               let (asset, resource) = await photo.fetchAssetAndResource(localIdentifier: localId),
+               let actualHash = try? await photo.contentHash(for: resource),
+               actualHash == expectedHash {
+                originalAsset = asset
+            }
+            let savedId = try await photo.saveVideoToLibrary(
+                from: named, preservingMetadataFrom: originalAsset)
             // If save returned nil, the compressed copy is NOT in the library — likely an
             // out-of-storage or iCloud-sync failure. Bail before any destructive step: do
             // not delete the original, do not mark anything processed, do not acknowledge.
             // The job stays 'ready' server-side and will be retried on the next sync.
             guard let savedId else {
-                print("[SyncEngine] saveVideoToLibrary returned nil for job \(job.jobId) — original kept, will retry.")
-                return
+                throw DownloadError.saveFailed
             }
 
             let usedCrf = job.crf ?? settings.crf
@@ -304,7 +326,19 @@ final class SyncEngine {
 
             try await azure.acknowledgeJob(jobId: job.jobId)
         } catch {
-            print("[SyncEngine] Download failed for job \(job.jobId): \(error)")
+            throw error
+        }
+    }
+
+    private enum DownloadError: LocalizedError {
+        case invalidURL, checksumMismatch, saveFailed
+
+        var errorDescription: String? {
+            switch self {
+            case .invalidURL: return "The server supplied an invalid download URL."
+            case .checksumMismatch: return "Download checksum mismatch. The original was kept; retry the download."
+            case .saveFailed: return "Photos could not save the video. Check Photos permission and available storage."
+            }
         }
     }
 

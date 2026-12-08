@@ -3,6 +3,8 @@ import json
 import re
 import subprocess
 import sys
+import struct
+import tempfile
 from datetime import datetime, timezone
 from fractions import Fraction
 from pathlib import Path
@@ -18,11 +20,21 @@ def require(condition, message):
 
 
 def run(*args, capture=False):
-    try:
-        return subprocess.run(args, check=True, text=True, encoding="utf-8",
-                              errors="replace", stdout=subprocess.PIPE if capture else None).stdout
-    except subprocess.CalledProcessError as error:
-        raise ValueError("{} exited with code {}".format(args[0], error.returncode)) from error
+    # Keep stderr off the pipe (ffmpeg can emit a lot) and retain a bounded diagnostic.
+    with tempfile.TemporaryFile() as diagnostic:
+        try:
+            return subprocess.run(args, check=True, text=True, encoding="utf-8",
+                                  errors="replace", stderr=diagnostic,
+                                  stdout=subprocess.PIPE if capture else None).stdout
+        except subprocess.CalledProcessError as error:
+            diagnostic.seek(0, 2)
+            diagnostic.seek(max(0, diagnostic.tell() - 4096))
+            detail = diagnostic.read().decode("utf-8", errors="replace")
+            detail = re.sub(r"https?://[^\s]+", "[URL]", detail)
+            detail = re.sub(r"/tmp/[^\s:]+", "[file]", detail)
+            detail = " | ".join(detail.strip().splitlines()[-8:])
+            raise ValueError("{} exited with code {}: {}".format(
+                args[0], error.returncode, detail or "no diagnostic output")) from error
 
 
 def probe(path):
@@ -77,6 +89,56 @@ def color_mode(path, video):
 
 def mebx(info):
     return [stream for stream in info["streams"] if stream.get("codec_tag_string") == "mebx"]
+
+
+def metadata_track_ids(path):
+    # Older Ubuntu ffprobe omits MOV track IDs. Read the actual tkhd IDs instead
+    # of guessing index + 1; IDs need not be sequential. Walk boxes without loading mdat.
+    with path.open("rb") as file:
+        def boxes(start, end):
+            position = start
+            while position < end:
+                require(end - position >= 8, "Truncated ISO media box")
+                file.seek(position)
+                size, kind = struct.unpack(">I4s", file.read(8))
+                header = 8
+                if size == 1:
+                    require(end - position >= 16, "Truncated extended ISO media box")
+                    size = struct.unpack(">Q", file.read(8))[0]
+                    header = 16
+                elif size == 0:
+                    size = end - position
+                require(header <= size <= end - position, "Invalid ISO media box size")
+                yield kind, position + header, position + size
+                position += size
+
+        def children(start, end, kind):
+            return [(a, b) for tag, a, b in boxes(start, end) if tag == kind]
+
+        ids = []
+        for moov_start, moov_end in children(0, path.stat().st_size, b"moov"):
+            for start, end in children(moov_start, moov_end, b"trak"):
+                headers = children(start, end, b"tkhd")
+                metadata = False
+                for mdia in children(start, end, b"mdia"):
+                    for minf in children(*mdia, b"minf"):
+                        for stbl in children(*minf, b"stbl"):
+                            for a, b in children(*stbl, b"stsd"):
+                                require(b - a >= 8, "Truncated sample description")
+                                metadata = any(tag == b"mebx" for tag, _, _ in boxes(a + 8, b))
+                if metadata:
+                    require(len(headers) == 1, "Metadata track has no unique track header")
+                    a, b = headers[0]
+                    file.seek(a)
+                    version = file.read(1)
+                    require(version in (b"\x00", b"\x01"), "Unsupported track header version")
+                    offset = 12 if version == b"\x00" else 20
+                    require(b - a >= offset + 4, "Truncated track header")
+                    file.seek(a + offset)
+                    track_id = struct.unpack(">I", file.read(4))[0]
+                    require(track_id > 0 and track_id not in ids, "Invalid metadata track ID")
+                    ids.append(track_id)
+        return ids
 
 
 def track_signature(path, stream):
@@ -174,6 +236,8 @@ def encode(input_path, output_path, crf):
     tracks = mebx(source)
     require(all(stream["codec_type"] in ("video", "audio") or stream in tracks
                 for stream in source["streams"]), "Source has tracks this encoder cannot preserve")
+    track_ids = metadata_track_ids(input_path) if tracks else []
+    require(len(track_ids) == len(tracks), "Could not identify every Apple metadata track")
     original_tags = tags(input_path)
     print("Color mode: {}; Apple metadata tracks: {}".format(mode, len(tracks)), flush=True)
 
@@ -193,9 +257,7 @@ def encode(input_path, output_path, crf):
         print("Restoring Apple timed metadata with MP4Box", flush=True)
         merged = output_path.with_name("merged" + output_path.suffix)
         args = ["MP4Box", "-add", str(output_path)]
-        for track in tracks:
-            track_id = int(track["id"], 0)
-            require(track_id > 0, "Invalid Apple metadata track ID")
+        for track_id in track_ids:
             args.extend(("-add", "{}#{}".format(input_path, track_id)))
         run(*args, "-new", str(merged))
         merged.replace(output_path)
