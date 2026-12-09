@@ -117,6 +117,24 @@ class AzureService {
         return try JSONDecoder().decode(ResetBatchResponse.self, from: data)
     }
 
+    func resetSelectedVideos(thumbprints: [String], localIds: [String]) async throws -> ResetBatchResponse {
+        struct Payload: Encodable {
+            let thumbprints: [String]
+            let deviceId: String
+            let localIds: [String]
+        }
+        var req = URLRequest(url: URL(string: "\(Settings.shared.baseURL)/Sync-Processed")!)
+        req.httpMethod = "DELETE"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        authHeaders.forEach { req.setValue($1, forHTTPHeaderField: $0) }
+        req.httpBody = try JSONEncoder().encode(
+            Payload(thumbprints: thumbprints, deviceId: Settings.shared.deviceId, localIds: localIds)
+        )
+        let (data, response) = try await URLSession.shared.data(for: req)
+        try assertOK(response)
+        return try JSONDecoder().decode(ResetBatchResponse.self, from: data)
+    }
+
     func uploadFile(at fileURL: URL, to sasURL: URL, progress: @escaping (Double) -> Void) async throws {
         var req = URLRequest(url: sasURL)
         req.httpMethod = "PUT"

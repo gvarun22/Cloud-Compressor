@@ -10,8 +10,9 @@ import encode
 
 
 def run_smoke_tests():
-    # Verify MP4Box is present and executable in the container image.
+    # Verify MP4Box and dovi_tool are present and executable in the container image.
     subprocess.run(["MP4Box", "-version"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["dovi_tool", "--version"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)

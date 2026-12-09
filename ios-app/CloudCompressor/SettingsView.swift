@@ -1,3 +1,5 @@
+import Photos
+import PhotosUI
 import SwiftUI
 
 struct SettingsView: View {
@@ -6,6 +8,7 @@ struct SettingsView: View {
     @State private var pendingBatchResetCount: Int?
     @State private var isResettingBatch = false
     @State private var batchResetStatus: String?
+    @State private var pickedVideos: [PhotosPickerItem] = []
 
     var body: some View {
         NavigationStack {
@@ -82,6 +85,21 @@ struct SettingsView: View {
                         pendingBatchResetCount = 10
                     }
                     .disabled(isResettingBatch)
+                    PhotosPicker(
+                        selection: $pickedVideos,
+                        maxSelectionCount: 20,
+                        matching: .videos,
+                        photoLibrary: .shared()
+                    ) {
+                        Label("Reset Selected Videos…", systemImage: "arrow.counterclockwise")
+                    }
+                    .disabled(isResettingBatch)
+                    .onChange(of: pickedVideos) { _, items in
+                        let ids = items.compactMap { $0.itemIdentifier }
+                        guard !ids.isEmpty else { return }
+                        pickedVideos = []
+                        Task { await performSelectedReset(localIdentifiers: ids) }
+                    }
                     if let batchResetStatus {
                         Text(batchResetStatus)
                             .font(.caption)
@@ -132,6 +150,19 @@ struct SettingsView: View {
             let result = try await AzureService.shared.resetLastProcessedVideos(count: count)
             settings.removeProcessed(thumbprints: result.thumbprints, sanitizedLocalIds: result.localIds)
             batchResetStatus = "Reset \(result.videosReset) video(s) locally and in Azure. Tap Upload Batch to re-queue."
+        } catch {
+            batchResetStatus = "Reset failed: \(error.localizedDescription)"
+        }
+    }
+
+    @MainActor
+    private func performSelectedReset(localIdentifiers: [String]) async {
+        isResettingBatch = true
+        batchResetStatus = "Resetting \(localIdentifiers.count) selected video(s)…"
+        defer { isResettingBatch = false }
+        do {
+            let count = try await SyncEngine.shared.requeueSelectedAssets(localIdentifiers: localIdentifiers)
+            batchResetStatus = "Reset & queued \(count) selected video(s) at front of queue. Tap Upload Batch to encode."
         } catch {
             batchResetStatus = "Reset failed: \(error.localizedDescription)"
         }

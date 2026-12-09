@@ -160,19 +160,27 @@ class PhotoLibraryService {
 
     // MARK: - Delete original
 
-    func deleteAsset(localIdentifier: String) async throws {
-        let result: PHFetchResult<PHAsset> = await withCheckedContinuation { cont in
+    func deleteAssets(localIdentifiers: [String]) async throws -> Int {
+        guard !localIdentifiers.isEmpty else { return 0 }
+        let eligible: [PHAsset] = await withCheckedContinuation { cont in
             DispatchQueue.global(qos: .userInitiated).async {
-                cont.resume(returning: PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil))
+                let result = PHAsset.fetchAssets(withLocalIdentifiers: localIdentifiers, options: nil)
+                var assets: [PHAsset] = []
+                result.enumerateObjects { asset, _, _ in
+                    let hasEdits = PHAssetResource.assetResources(for: asset)
+                        .contains { $0.type == .adjustmentData }
+                    if !hasEdits {
+                        assets.append(asset)
+                    }
+                }
+                cont.resume(returning: assets)
             }
         }
-        guard let asset = result.firstObject else { return }
-        guard !PHAssetResource.assetResources(for: asset).contains(where: { $0.type == .adjustmentData }) else {
-            throw ExportError.assetHasEdits
-        }
+        guard !eligible.isEmpty else { return 0 }
         try await PHPhotoLibrary.shared().performChanges {
-            PHAssetChangeRequest.deleteAssets(result)
+            PHAssetChangeRequest.deleteAssets(eligible as NSFastEnumeration)
         }
+        return eligible.count
     }
 
     // MARK: - Save to library

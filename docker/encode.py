@@ -54,6 +54,25 @@ def single_video(info):
     return video[0]
 
 
+def has_dolby_vision(path, video):
+    dolby_tags = ("dvh1", "dvhe", "dva1", "dvav", "dav1")
+    if video.get("codec_tag_string") in dolby_tags:
+        return True
+    if any("dovi" in item.get("side_data_type", "").lower()
+           or "dolby vision" in item.get("side_data_type", "").lower()
+           for item in video.get("side_data_list", [])):
+        return True
+    if video.get("codec_name") in ("hevc", "h264", "av1"):
+        trace = subprocess.run(
+            ["ffprobe", "-v", "trace", "-show_entries", "format=format_name", str(path)],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace",
+        ).stderr
+        if re.search(r"type:'(?:dvcC|dvvC|dvwC)'", trace):
+            return True
+    return False
+
+
 def color_mode(path, video):
     transfer = video.get("color_transfer")
     if transfer in ("smpte2084", "arib-std-b67"):
@@ -64,20 +83,8 @@ def color_mode(path, video):
     if transfer in (None, "unknown", "unspecified"):
         # Only skip Dolby Vision streams that lack an HLG/PQ base layer (e.g. Profile 5 IPTPQc2),
         # since re-encoding those without a Dolby Vision pipeline corrupts colors.
-        dolby_tags = ("dvh1", "dvhe", "dva1", "dvav", "dav1")
-        if (video["codec_name"] in ("hevc", "h264", "av1") or
-                video.get("codec_tag_string") in dolby_tags):
-            trace = subprocess.run(
-                ["ffprobe", "-v", "trace", "-show_entries", "format=format_name", str(path)],
-                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                text=True, encoding="utf-8", errors="replace",
-            ).stderr
-            if (video.get("codec_tag_string") in dolby_tags
-                    or re.search(r"type:'(?:dvcC|dvvC|dvwC)'", trace)
-                    or any("dovi" in item.get("side_data_type", "").lower()
-                           or "dolby vision" in item.get("side_data_type", "").lower()
-                           for item in video.get("side_data_list", []))):
-                raise SkipSource("Dolby Vision without an HLG/PQ base layer is not supported; keeping the original")
+        if has_dolby_vision(path, video):
+            raise SkipSource("Dolby Vision without an HLG/PQ base layer is not supported; keeping the original")
         return "sdr"
 
     if transfer not in ("bt709", "smpte170m", "bt470m", "gamma22", "gamma28",
@@ -227,7 +234,7 @@ def pixel_aspect(video):
     return Fraction(ratio.replace(":", "/")) if ratio not in (None, "N/A", "0:1") else Fraction(1)
 
 
-def validate(source, result, output_info, original_tags, marker):
+def validate(source, result, output_info, original_tags, marker, expect_dovi=False):
     source_audio, output_audio = streams(source, "audio"), streams(output_info, "audio")
     require(len(source_audio) == len(output_audio), "Audio stream count changed")
     for before, after, label in [
@@ -252,6 +259,8 @@ def validate(source, result, output_info, original_tags, marker):
         value = video.get(key)
         if value not in (None, "unknown", "unspecified"):
             require(value == encoded.get(key), "Video {} changed".format(key))
+    if expect_dovi:
+        require(has_dolby_vision(result, encoded), "Dolby Vision metadata was lost")
     source_aspect = pixel_aspect(video)
     require((1 / source_aspect if rotated else source_aspect) == pixel_aspect(encoded),
             "Display aspect ratio changed")
@@ -271,10 +280,23 @@ def validate(source, result, output_info, original_tags, marker):
         "-i", str(result), "-map", "0:v:0", "-map", "0:a?", "-f", "null", "-")
 
 
+def extract_dovi_rpu(input_path, rpu_path):
+    annexb = rpu_path.with_suffix(".hevc")
+    try:
+        run("ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(input_path),
+            "-map", "0:v:0", "-c:v", "copy", "-bsf:v", "hevc_mp4toannexb", "-f", "hevc", str(annexb))
+        run("dovi_tool", "extract-rpu", str(annexb), "-o", str(rpu_path))
+    finally:
+        if annexb.exists():
+            annexb.unlink()
+    require(rpu_path.exists() and rpu_path.stat().st_size > 0, "Failed to extract Dolby Vision RPU")
+
+
 def encode(input_path, output_path, crf):
     source = probe(input_path)
     video = single_video(source)
     mode = color_mode(input_path, video)
+    dovi = mode in ("hlg", "pq") and video.get("codec_name") == "hevc" and has_dolby_vision(input_path, video)
     orientation(video)
     tracks = mebx(source)
     require(all(stream["codec_type"] in ("video", "audio") or stream in tracks
@@ -282,22 +304,45 @@ def encode(input_path, output_path, crf):
     track_ids = metadata_track_ids(input_path) if tracks else []
     require(len(track_ids) == len(tracks), "Could not identify every Apple metadata track")
     original_tags = tags(input_path)
-    print("Color mode: {}; Apple metadata tracks: {}".format(mode, len(tracks)), flush=True)
+    print("Color mode: {}; Dolby Vision: {}; Apple metadata tracks: {}".format(
+        mode, dovi, len(tracks)), flush=True)
 
     options = []
     for key, flag in (("color_primaries", "-color_primaries"), ("color_transfer", "-color_trc"),
                       ("color_space", "-colorspace"), ("color_range", "-color_range")):
         if video.get(key) not in (None, "unknown", "unspecified"):
             options.extend((flag, video[key]))
-    if mode == "pq" and video.get("pix_fmt") in ("yuv420p10le", "yuv420p10be"):
-        options.extend(("-x265-params", "hdr-opt=1"))
 
-    run("ffmpeg", "-nostdin", "-v", "warning", "-xerror",
-        "-i", str(input_path), "-map", "0:v:0", "-map", "0:a?",
-        "-c:v", "libx265", "-crf", crf, "-preset", "veryfast", "-tag:v", "hvc1",
-        "-pix_fmt", "yuv420p10le", *options, "-c:a", "copy", str(output_path))
-    if tracks:
-        print("Restoring Apple timed metadata with MP4Box", flush=True)
+    x265_params = []
+    if mode == "pq" and video.get("pix_fmt") in ("yuv420p10le", "yuv420p10be"):
+        x265_params.append("hdr-opt=1")
+
+    rpu_path = output_path.with_suffix(".rpu.bin")
+    try:
+        if dovi:
+            print("Extracting Dolby Vision RPU with dovi_tool", flush=True)
+            extract_dovi_rpu(input_path, rpu_path)
+            dv_profile = "8.4" if mode == "hlg" else "8.1"
+            x265_params.extend((
+                "dolby-vision-profile={}".format(dv_profile),
+                "dolby-vision-rpu={}".format(rpu_path),
+                "vbv-bufsize=40000",
+                "vbv-maxrate=40000",
+            ))
+
+        if x265_params:
+            options.extend(("-x265-params", ":".join(x265_params)))
+
+        run("ffmpeg", "-nostdin", "-v", "warning", "-xerror",
+            "-i", str(input_path), "-map", "0:v:0", "-map", "0:a?",
+            "-c:v", "libx265", "-crf", crf, "-preset", "veryfast", "-tag:v", "hvc1",
+            "-pix_fmt", "yuv420p10le", *options, "-c:a", "copy", str(output_path))
+    finally:
+        if rpu_path.exists():
+            rpu_path.unlink()
+
+    if tracks or dovi:
+        print("Remuxing with MP4Box (Apple timed metadata / Dolby Vision box)", flush=True)
         merged = output_path.with_name("merged" + output_path.suffix)
         args = ["MP4Box", "-add", str(output_path)]
         for track_id in track_ids:
@@ -321,7 +366,7 @@ def encode(input_path, output_path, crf):
     expected = [track_signature(input_path, track) for track in tracks]
     actual = [track_signature(output_path, track) for track in mebx(final)]
     verify_metadata_tracks(expected, actual)
-    validate(source, output_path, final, original_tags, marker)
+    validate(source, output_path, final, original_tags, marker, expect_dovi=dovi)
 
     digest = hashlib.sha256()
     with output_path.open("rb") as encoded:

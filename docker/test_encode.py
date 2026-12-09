@@ -168,6 +168,14 @@ class EncoderValidationTests(unittest.TestCase):
                     encode.encode(inp, out, "22")
             self.assertFalse(out.with_suffix(".validation").exists())
 
+    def test_lost_dolby_vision_metadata_fails_validation(self):
+        video = {"codec_type": "video", "codec_name": "hevc", "width": 1280, "height": 720,
+                 "color_primaries": "bt2020", "color_transfer": "arib-std-b67"}
+        info = {"format": {"duration": "5.00"}, "streams": [video]}
+        with patch("encode.has_dolby_vision", return_value=False):
+            with self.assertRaisesRegex(ValueError, "Dolby Vision metadata was lost"):
+                encode.validate(info, Path("output.mov"), info, {}, "marker", expect_dovi=True)
+
 
 if __name__ == "__main__":
     unittest.main()

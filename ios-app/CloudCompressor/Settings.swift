@@ -92,6 +92,13 @@ final class Settings {
         persistQueue()
     }
 
+    func prependToUploadQueue(_ items: [UploadQueueItem]) {
+        let newIds = Set(items.map { $0.localId })
+        uploadQueue.removeAll { newIds.contains($0.localId) }
+        uploadQueue.insert(contentsOf: items, at: 0)
+        persistQueue()
+    }
+
     func removeProcessedLocal(_ localId: String) {
         processedLocalIds.remove(localId)
         Defaults.shared.set(Array(processedLocalIds), forKey: "processedLocalIds")

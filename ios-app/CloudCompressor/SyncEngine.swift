@@ -220,16 +220,26 @@ final class SyncEngine {
         }
         guard !readyJobs.isEmpty else { return }
 
-        lastSyncResults = []  // clear only when new downloads are actually starting
         status = .running("Downloading \(readyJobs.count) job(s)…")
         var failures: [String] = []
+        var pendingDeleteIds: [String] = []
         for job in readyJobs {
             guard !Task.isCancelled else { break }
             do {
-                try await downloadAndSave(job)
+                if let deleteId = try await downloadAndSave(job) {
+                    pendingDeleteIds.append(deleteId)
+                }
             } catch {
                 failures.append("\(job.originalName ?? job.jobId): \(error.localizedDescription)")
                 print("[SyncEngine] Download failed for job \(job.jobId): \(error)")
+            }
+        }
+        if !pendingDeleteIds.isEmpty {
+            do {
+                let deleted = try await photo.deleteAssets(localIdentifiers: pendingDeleteIds)
+                print("[SyncEngine] Deleted \(deleted) of \(pendingDeleteIds.count) verified original(s) in one batch.")
+            } catch {
+                print("[SyncEngine] Replacements imported, but batched original deletion failed: \(error)")
             }
         }
         if !failures.isEmpty {
@@ -237,7 +247,7 @@ final class SyncEngine {
         }
     }
 
-    private func downloadAndSave(_ job: CompletedJob) async throws {
+    private func downloadAndSave(_ job: CompletedJob) async throws -> String? {
         guard let urlString = job.downloadUrl, let downloadURL = URL(string: urlString),
               downloadURL.scheme == "https", downloadURL.host != nil else {
             throw DownloadError.invalidURL
@@ -294,13 +304,16 @@ final class SyncEngine {
                let compHash = try? await photo.contentHash(for: res) {
                 settings.markProcessed(compHash, crf: usedCrf, filename: filename, localId: savedId)
             }
-            lastSyncResults.append(SyncedVideo(
+            lastSyncResults.insert(SyncedVideo(
                 filename: filename,
                 originalSizeBytes: job.originalSizeBytes,
                 compressedSizeBytes: job.compressedSizeBytes,
                 localIdentifier: savedId,
                 savedAt: Date()
-            ))
+            ), at: 0)
+            if lastSyncResults.count > 50 {
+                lastSyncResults = Array(lastSyncResults.prefix(50))
+            }
             if let data = try? JSONEncoder().encode(lastSyncResults) {
                 Defaults.shared.set(data, forKey: "lastSyncResults")
             }
@@ -309,25 +322,48 @@ final class SyncEngine {
             if let photoId = job.photoId, !photoId.isEmpty {
                 settings.markProcessed(photoId, crf: 0, filename: filename, localId: job.localId)
             }
+            var verifiedDeleteId: String?
             if job.outputSha256 != nil, let localId = job.localId, !localId.isEmpty {
                 settings.markProcessedLocal(localId)
                 if let expectedHash = job.photoId, !expectedHash.isEmpty,
                    let (_, resource) = await photo.fetchAssetAndResource(localIdentifier: localId),
                    let actualHash = try? await photo.contentHash(for: resource), actualHash == expectedHash {
-                    do {
-                        try await photo.deleteAsset(localIdentifier: localId)
-                    } catch {
-                        print("[SyncEngine] Replacement imported, but original deletion failed for job \(job.jobId): \(error)")
-                    }
+                    verifiedDeleteId = localId
                 } else {
                     print("[SyncEngine] Replacement imported, but could not verify the original for job \(job.jobId) — original kept.")
                 }
             }
 
             try await azure.acknowledgeJob(jobId: job.jobId)
+            return verifiedDeleteId
         } catch {
             throw error
         }
+    }
+
+    func requeueSelectedAssets(localIdentifiers: [String]) async throws -> Int {
+        var hashes: [String] = []
+        var items: [UploadQueueItem] = []
+        var validIds: [String] = []
+
+        for localId in localIdentifiers {
+            guard let (_, resource) = await photo.fetchAssetAndResource(localIdentifier: localId) else { continue }
+            guard let hash = try? await photo.contentHash(for: resource) else { continue }
+            let size = (resource.value(forKey: "fileSize") as? Int64) ?? 0
+            hashes.append(hash)
+            validIds.append(localId)
+            items.append(UploadQueueItem(localId: localId, sizeBytes: size,
+                                         filename: resource.originalFilename, previousCrf: nil))
+        }
+        guard !validIds.isEmpty else { return 0 }
+
+        _ = try await azure.resetSelectedVideos(thumbprints: hashes, localIds: validIds)
+        let sanitizedIds = validIds.map {
+            $0.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "\\", with: "_")
+        }
+        settings.removeProcessed(thumbprints: hashes, sanitizedLocalIds: sanitizedIds)
+        settings.prependToUploadQueue(items)
+        return items.count
     }
 
     private enum DownloadError: LocalizedError {
