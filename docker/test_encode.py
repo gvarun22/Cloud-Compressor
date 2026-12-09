@@ -105,10 +105,25 @@ class EncoderValidationTests(unittest.TestCase):
                 encode.validate(info, Path("output.mov"), info, original_tags,
                                 "cloudcompressor:v1:crf22:2026-12-08T00:00:00Z")
 
-    def test_track_signature_matches_payload_hashes_regardless_of_muxer_timing(self):
-        with patch("encode.run", return_value='{"packets": [{"data_hash": "SHA256:aaa"}, {"data_hash": "SHA256:bbb"}]}'):
-            sig = encode.track_signature(Path("output.mov"), {"index": 2})
-        self.assertEqual(sig, ["SHA256:aaa", "SHA256:bbb"])
+    def test_track_signature_and_tolerant_timing_match_harmless_remux_rounding(self):
+        source_json = '{"packets": [{"pts": 0, "duration": 600, "data_hash": "SHA256:aaa"}, {"pts": 600, "duration": 600, "data_hash": "SHA256:bbb"}]}'
+        remux_json = '{"packets": [{"pts": 2, "duration": 998, "data_hash": "SHA256:aaa"}, {"pts": 1005, "duration": 1002, "data_hash": "SHA256:bbb"}]}'
+        with patch("encode.run", side_effect=[source_json, remux_json]):
+            expected = encode.track_signature(Path("input.mov"), {"index": 2, "time_base": "1/600"})
+            actual = encode.track_signature(Path("output.mov"), {"index": 3, "time_base": "1/1000"})
+        encode.verify_metadata_tracks([expected], [actual])
+
+    def test_shifted_metadata_timestamps_fail_validation(self):
+        expected = [[("SHA256:aaa", 0.0, 1.0), ("SHA256:bbb", 1.0, 1.0)]]
+        shifted = [[("SHA256:aaa", 0.5, 1.0), ("SHA256:bbb", 1.5, 1.0)]]
+        with self.assertRaisesRegex(ValueError, "lost or shifted"):
+            encode.verify_metadata_tracks(expected, shifted)
+
+    def test_changed_metadata_duration_fails_validation(self):
+        expected = [[("SHA256:aaa", 0.0, 1.0)]]
+        stretched = [[("SHA256:aaa", 0.0, 1.5)]]
+        with self.assertRaisesRegex(ValueError, "lost or shifted"):
+            encode.verify_metadata_tracks(expected, stretched)
 
 
 if __name__ == "__main__":

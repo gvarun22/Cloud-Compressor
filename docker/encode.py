@@ -142,14 +142,45 @@ def metadata_track_ids(path):
 
 
 def track_signature(path, stream):
-    # Compare sample payload hashes rather than track IDs, extradata framing, or
-    # exact muxer-rescaled timestamps, which MP4Box can normalize when re-muxing.
+    # Capture sample payload hashes and timing in seconds so we can verify sync
+    # with a small rounding tolerance without failing on MP4Box extradata or
+    # timescale re-serialization.
     info = json.loads(run("ffprobe", "-v", "error", "-select_streams", str(stream["index"]),
-                          "-show_packets", "-show_entries", "packet=data_hash",
+                          "-show_packets", "-show_entries", "packet=pts,dts,duration,data_hash",
                           "-show_data_hash", "sha256", "-of", "json", str(path), capture=True))
-    packets = [packet["data_hash"] for packet in info.get("packets", []) if packet.get("data_hash")]
+    time_base = Fraction(stream["time_base"])
+    packets = []
+    for packet in info.get("packets", []):
+        data_hash = packet.get("data_hash")
+        timestamp = packet.get("pts", packet.get("dts"))
+        require(data_hash and timestamp is not None, "Apple timed metadata sample is incomplete")
+        packets.append((
+            data_hash,
+            float(int(timestamp) * time_base),
+            float(int(packet.get("duration", 0)) * time_base),
+        ))
     require(packets, "Apple timed metadata track has no readable samples")
     return packets
+
+
+def verify_metadata_tracks(expected_tracks, actual_tracks, tolerance=0.1):
+    require(len(expected_tracks) == len(actual_tracks), "Apple timed metadata track count changed")
+    remaining = list(actual_tracks)
+    for expected in expected_tracks:
+        matched = None
+        for index, actual in enumerate(remaining):
+            if len(expected) != len(actual):
+                continue
+            if all(
+                exp_hash == act_hash
+                and abs(exp_pts - act_pts) <= tolerance
+                and abs(exp_dur - act_dur) <= tolerance
+                for (exp_hash, exp_pts, exp_dur), (act_hash, act_pts, act_dur) in zip(expected, actual)
+            ):
+                matched = index
+                break
+        require(matched is not None, "Apple timed metadata was lost or shifted")
+        remaining.pop(matched)
 
 
 ESSENTIAL_TAGS = (
@@ -287,8 +318,7 @@ def encode(input_path, output_path, crf):
     final = probe(output_path)
     expected = [track_signature(input_path, track) for track in tracks]
     actual = [track_signature(output_path, track) for track in mebx(final)]
-    require(sorted(expected) == sorted(actual),
-            "Apple timed metadata was lost or changed")
+    verify_metadata_tracks(expected, actual)
     validate(source, output_path, final, original_tags, marker)
 
     digest = hashlib.sha256()
