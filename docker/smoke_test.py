@@ -48,7 +48,9 @@ def run_smoke_tests():
                 subprocess.run(
                     ["exiftool", "-overwrite_original", "-Rotation#=90",
                      "-Keys:CreationDate=2026:11:21 18:30:00+05:30",
-                     "-Keys:Make=Apple", str(original)],
+                     "-Keys:Make=Apple",
+                     "-VideoKeys:LensModel=iPhone 15 Pro back triple camera 6.765mm f/1.78",
+                     str(original)],
                     check=True, stdout=subprocess.DEVNULL,
                 )
 
@@ -61,6 +63,7 @@ def run_smoke_tests():
                 final_tags = encode.tags(output)
                 assert final_tags.get("Keys:CreationDate") == "2026:11:21 18:30:00+05:30", final_tags
                 assert final_tags.get("Keys:Make") == "Apple", final_tags
+                assert final_tags.get("VideoKeys:LensModel") == "iPhone 15 Pro back triple camera 6.765mm f/1.78", final_tags
 
             print("SMOKE PASS {} ({})".format(mode, suffix), flush=True)
 

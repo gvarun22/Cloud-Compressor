@@ -114,4 +114,22 @@ public class DurabilityGateTests
     {
         Assert.Equal(expected, AcknowledgeJob.ShouldDeleteOutputBlob(status, blobName));
     }
+
+    [Fact]
+    public void SyncProcessed_SelectRecentHashesGroupsOriginalAndCompressedByFilename()
+    {
+        var records = new[]
+        {
+            new ProcessedHashRecord("h1_orig", "2026-12-09T01:00:00Z", "IMG_001.MOV"),
+            new ProcessedHashRecord("h1_comp", "2026-12-09T01:00:01Z", "IMG_001.MOV"),
+            new ProcessedHashRecord("h2_orig", "2026-12-09T02:00:00Z", "IMG_002.MOV"),
+            new ProcessedHashRecord("h2_comp", "2026-12-09T02:00:01Z", "IMG_002.MOV"),
+            new ProcessedHashRecord("h3_only", "2026-12-09T03:00:00Z", ""),
+        };
+
+        var (thumbprints, videoKeys) = SyncProcessed.SelectRecentHashesToDelete(records, 2);
+
+        Assert.Equal(new[] { "h3_only", "IMG_002.MOV" }, videoKeys);
+        Assert.Equal(new[] { "h3_only", "h2_comp", "h2_orig" }, thumbprints);
+    }
 }

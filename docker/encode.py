@@ -191,15 +191,16 @@ ESSENTIAL_TAGS = (
     "ItemList:GPSCoordinates",
     "Keys:Make",
     "Keys:Model",
+    "VideoKeys:LensModel",
     "UserData:Make",
     "UserData:Model",
 )
 
 
 def tags(path):
-    values, = json.loads(run("exiftool", "-j", "-G1", "-n", "-Keys:all", "-ItemList:all",
-                             "-UserData:all", "-QuickTime:CreateDate", "-Comment", str(path),
-                             capture=True))
+    values, = json.loads(run("exiftool", "-j", "-G1", "-n", "-Keys:all", "-VideoKeys:all",
+                             "-ItemList:all", "-UserData:all", "-QuickTime:CreateDate", "-Comment",
+                             str(path), capture=True))
     require("ExifTool:Error" not in values, "ExifTool could not read metadata")
     return values
 
@@ -307,7 +308,8 @@ def encode(input_path, output_path, crf):
         merged.replace(output_path)
 
     run("exiftool", "-overwrite_original", "-TagsFromFile", str(input_path),
-        "-Keys:all>Keys:all", "-ItemList:all>ItemList:all", "-UserData:all>UserData:all",
+        "-Keys:all>Keys:all", "-VideoKeys:all>VideoKeys:all", "-AudioKeys:all>AudioKeys:all",
+        "-ItemList:all>ItemList:all", "-UserData:all>UserData:all",
         "-QuickTime:CreateDate", "-QuickTime:ModifyDate",
         "-QuickTime:TrackCreateDate", "-QuickTime:TrackModifyDate",
         "-QuickTime:MediaCreateDate", "-QuickTime:MediaModifyDate",

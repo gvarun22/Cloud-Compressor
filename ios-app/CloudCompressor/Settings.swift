@@ -97,6 +97,32 @@ final class Settings {
         Defaults.shared.set(Array(processedLocalIds), forKey: "processedLocalIds")
     }
 
+    func removeProcessed(thumbprints: [String], sanitizedLocalIds: [String]) {
+        let hashSet = Set(thumbprints)
+        let sanitizedIdSet = Set(sanitizedLocalIds)
+
+        for hash in hashSet {
+            processedHashes.removeValue(forKey: hash)
+        }
+        pendingHashPushes.removeAll { hashSet.contains($0.thumbprint) }
+        persistProcessedHashes()
+
+        if !sanitizedIdSet.isEmpty {
+            processedLocalIds = processedLocalIds.filter { id in
+                let sanitized = id.replacingOccurrences(of: "/", with: "_")
+                                  .replacingOccurrences(of: "\\", with: "_")
+                return !sanitizedIdSet.contains(sanitized)
+            }
+            compressedCrfs = compressedCrfs.filter { id, _ in
+                let sanitized = id.replacingOccurrences(of: "/", with: "_")
+                                  .replacingOccurrences(of: "\\", with: "_")
+                return !sanitizedIdSet.contains(sanitized)
+            }
+            Defaults.shared.set(Array(processedLocalIds), forKey: "processedLocalIds")
+            persistCompressedCrfs()
+        }
+    }
+
     func clearProcessed() {
         processedHashes    = [:]
         processedLocalIds  = []

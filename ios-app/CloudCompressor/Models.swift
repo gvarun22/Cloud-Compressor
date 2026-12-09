@@ -26,6 +26,13 @@ struct UploadUrlResponse: Codable {
     let jobId: String
 }
 
+struct ResetBatchResponse: Codable {
+    let videosReset: Int
+    let thumbprints: [String]
+    let localIds: [String]
+    let filenames: [String]
+}
+
 struct VideoItem: Identifiable {
     let id: String          // PHAsset.localIdentifier
     let filename: String

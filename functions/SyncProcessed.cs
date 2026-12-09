@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Azure;
 using Azure.Data.Tables;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
@@ -85,6 +86,100 @@ public class SyncProcessed(TableServiceClient tableService)
         return new OkObjectResult(new { upserted = entries.Count });
     }
 
+    // DELETE /api/Sync-Processed?last=5&deviceId=X
+    // Removes the most recent N processed videos (both original crf=0 and compressed crf>0
+    // hashes) from ProcessedHashes and matching rows from DeviceVideoMap, returning the
+    // deleted thumbprints and localIds so the iOS app removes the exact same items locally.
+    [Function("Sync-Processed-Delete")]
+    public async Task<IActionResult> Delete(
+        [HttpTrigger(AuthorizationLevel.Function, "delete", Route = "Sync-Processed")] HttpRequest req)
+    {
+        var lastParam = req.Query["last"].ToString();
+        if (!int.TryParse(lastParam, out var count) || count < 1 || count > 50)
+            return new BadRequestObjectResult("Query param 'last' must be an integer between 1 and 50");
+
+        var deviceId = req.Query["deviceId"].ToString();
+
+        await _table.CreateIfNotExistsAsync();
+        await _deviceMap.CreateIfNotExistsAsync();
+
+        var allHashes = new List<ProcessedHashRecord>();
+        await foreach (var entity in _table.QueryAsync<TableEntity>(filter: "PartitionKey eq 'hashes'"))
+        {
+            allHashes.Add(new ProcessedHashRecord(
+                entity.RowKey,
+                entity.GetString("processedAt") ?? "",
+                entity.GetString("filename") ?? ""
+            ));
+        }
+
+        var (selectedHashes, selectedFilenames) = SelectRecentHashesToDelete(allHashes, count);
+        var hashSet = new HashSet<string>(selectedHashes);
+        var deletedThumbprints = new List<string>();
+
+        foreach (var thumbprint in selectedHashes)
+        {
+            try
+            {
+                await _table.DeleteEntityAsync("hashes", thumbprint, ETag.All);
+                deletedThumbprints.Add(thumbprint);
+            }
+            catch (RequestFailedException ex) when (ex.Status == 404) { }
+        }
+
+        var deletedLocalIds = new List<string>();
+        if (!string.IsNullOrEmpty(deviceId) && hashSet.Count > 0)
+        {
+            await foreach (var row in _deviceMap.QueryAsync<TableEntity>(filter: $"PartitionKey eq '{deviceId}'"))
+            {
+                var hash = row.GetString("hash");
+                if (string.IsNullOrEmpty(hash) || !hashSet.Contains(hash)) continue;
+                try
+                {
+                    await _deviceMap.DeleteEntityAsync(deviceId, row.RowKey, ETag.All);
+                    deletedLocalIds.Add(row.RowKey);
+                }
+                catch (RequestFailedException ex) when (ex.Status == 404) { }
+            }
+        }
+
+        return new OkObjectResult(new
+        {
+            videosReset = selectedFilenames.Count,
+            thumbprints = deletedThumbprints,
+            localIds    = deletedLocalIds,
+            filenames   = selectedFilenames
+        });
+    }
+
+    internal static (List<string> Thumbprints, List<string> VideoKeys) SelectRecentHashesToDelete(
+        IEnumerable<ProcessedHashRecord> records, int videoCount)
+    {
+        var ordered = records
+            .OrderByDescending(r => r.ProcessedAt, StringComparer.Ordinal)
+            .ToList();
+
+        var selectedKeys = new List<string>();
+        var selectedKeySet = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var record in ordered)
+        {
+            var key = string.IsNullOrEmpty(record.Filename) ? record.Thumbprint : record.Filename;
+            if (selectedKeySet.Add(key))
+            {
+                selectedKeys.Add(key);
+                if (selectedKeys.Count >= videoCount) break;
+            }
+        }
+
+        var thumbprints = ordered
+            .Where(r => selectedKeySet.Contains(string.IsNullOrEmpty(r.Filename) ? r.Thumbprint : r.Filename))
+            .Select(r => r.Thumbprint)
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+
+        return (thumbprints, selectedKeys);
+    }
+
     // GET /api/Sync-Device-Map?deviceId=X
     // Returns every known localId → hash mapping for this device, sourced from both
     // the DeviceVideoMap table (compressed copies + recent uploads) and the legacy
@@ -142,3 +237,5 @@ public class ProcessedHashDto
     public string? DeviceId    { get; set; }
     public string? LocalId     { get; set; }
 }
+
+public record ProcessedHashRecord(string Thumbprint, string ProcessedAt, string Filename);

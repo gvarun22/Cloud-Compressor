@@ -3,6 +3,9 @@ import SwiftUI
 struct SettingsView: View {
     @Bindable private var settings = Settings.shared
     @State private var showClearConfirm = false
+    @State private var pendingBatchResetCount: Int?
+    @State private var isResettingBatch = false
+    @State private var batchResetStatus: String?
 
     var body: some View {
         NavigationStack {
@@ -69,11 +72,24 @@ struct SettingsView: View {
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Button("Reset", role: .destructive) { showClearConfirm = true }
+                        Button("Reset All Local", role: .destructive) { showClearConfirm = true }
                     }
-                } footer: { Text("Clear this if you deleted a compressed copy and want the original to be re-encoded.") }
+                    Button("Reset Last 5 Videos (Local + Azure)", role: .destructive) {
+                        pendingBatchResetCount = 5
+                    }
+                    .disabled(isResettingBatch)
+                    Button("Reset Last 10 Videos (Local + Azure)", role: .destructive) {
+                        pendingBatchResetCount = 10
+                    }
+                    .disabled(isResettingBatch)
+                    if let batchResetStatus {
+                        Text(batchResetStatus)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } footer: { Text("Resetting the last 5 or 10 videos clears both local and Azure tracking so restored originals or skipped videos re-queue on your next sync.") }
                 .confirmationDialog(
-                    "Reset processed history?",
+                    "Reset local processed history?",
                     isPresented: $showClearConfirm,
                     titleVisibility: .visible
                 ) {
@@ -82,10 +98,42 @@ struct SettingsView: View {
                 } message: {
                     Text("The next sync will re-evaluate all videos. Already-compressed videos with the encode tag embedded will still be skipped.")
                 }
+                .confirmationDialog(
+                    "Reset last \(pendingBatchResetCount ?? 5) videos?",
+                    isPresented: Binding(
+                        get: { pendingBatchResetCount != nil },
+                        set: { if !$0 { pendingBatchResetCount = nil } }
+                    ),
+                    titleVisibility: .visible
+                ) {
+                    if let count = pendingBatchResetCount {
+                        Button("Reset Last \(count) Videos", role: .destructive) {
+                            Task { await performBatchReset(count: count) }
+                        }
+                    }
+                    Button("Cancel", role: .cancel) { pendingBatchResetCount = nil }
+                } message: {
+                    Text("This removes the last \(pendingBatchResetCount ?? 5) videos from both local storage and Azure ProcessedHashes so restored originals can be re-encoded.")
+                }
 
 
             }
             .navigationTitle("Settings")
+        }
+    }
+
+    @MainActor
+    private func performBatchReset(count: Int) async {
+        pendingBatchResetCount = nil
+        isResettingBatch = true
+        batchResetStatus = "Resetting last \(count) videos…"
+        defer { isResettingBatch = false }
+        do {
+            let result = try await AzureService.shared.resetLastProcessedVideos(count: count)
+            settings.removeProcessed(thumbprints: result.thumbprints, sanitizedLocalIds: result.localIds)
+            batchResetStatus = "Reset \(result.videosReset) video(s) locally and in Azure. Tap Upload Batch to re-queue."
+        } catch {
+            batchResetStatus = "Reset failed: \(error.localizedDescription)"
         }
     }
 

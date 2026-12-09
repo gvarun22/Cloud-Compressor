@@ -103,6 +103,20 @@ class AzureService {
         try assertOK(response)
     }
 
+    func resetLastProcessedVideos(count: Int) async throws -> ResetBatchResponse {
+        var comps = URLComponents(string: "\(Settings.shared.baseURL)/Sync-Processed")!
+        comps.queryItems = [
+            URLQueryItem(name: "last", value: String(count)),
+            URLQueryItem(name: "deviceId", value: Settings.shared.deviceId)
+        ]
+        var req = URLRequest(url: comps.url!)
+        req.httpMethod = "DELETE"
+        authHeaders.forEach { req.setValue($1, forHTTPHeaderField: $0) }
+        let (data, response) = try await URLSession.shared.data(for: req)
+        try assertOK(response)
+        return try JSONDecoder().decode(ResetBatchResponse.self, from: data)
+    }
+
     func uploadFile(at fileURL: URL, to sasURL: URL, progress: @escaping (Double) -> Void) async throws {
         var req = URLRequest(url: sasURL)
         req.httpMethod = "PUT"
