@@ -68,6 +68,39 @@ def run_smoke_tests():
 
             print("SMOKE PASS {} ({})".format(mode, suffix), flush=True)
 
+        # Synthetic Dolby Vision Profile 8.4 (iPhone HLG HDR + RPU) end-to-end test.
+        dv_cfg = root / "dv84.json"
+        dv_cfg.write_text('{"cm_version":"V40","length":24,"level6":{"max_display_mastering_luminance":1000,"min_display_mastering_luminance":1,"max_content_light_level":1000,"max_frame_average_light_level":400}}', encoding="ascii")
+        dv_rpu = root / "dv84.rpu.bin"
+        subprocess.run(["dovi_tool", "-m", "4", "generate", "-j", str(dv_cfg), "-o", str(dv_rpu)], check=True)
+        dv_base = root / "dv-base.hevc"
+        subprocess.run([
+            "ffmpeg", "-nostdin", "-v", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=size=128x96:rate=24:duration=1",
+            "-vf", "format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc",
+            "-c:v", "libx265", "-preset", "ultrafast", "-pix_fmt", "yuv420p10le",
+            "-color_primaries", "bt2020", "-color_trc", "arib-std-b67", "-colorspace", "bt2020nc",
+            "-f", "hevc", str(dv_base),
+        ], check=True)
+        dv_hevc = root / "dv-input.hevc"
+        subprocess.run(["dovi_tool", "inject-rpu", "-i", str(dv_base), "--rpu-in", str(dv_rpu), "-o", str(dv_hevc)], check=True)
+        dv_audio = root / "dv-audio.m4a"
+        subprocess.run([
+            "ffmpeg", "-nostdin", "-v", "error", "-y",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:a", "aac", str(dv_audio),
+        ], check=True)
+        dv_input = root / "in-dv84.mov"
+        subprocess.run([
+            "MP4Box", "-add", "{}:fps=24:dvp=8.4".format(dv_hevc),
+            "-add", str(dv_audio), "-brand", "qt  ", "-new", str(dv_input),
+        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        dv_output = root / "out-dv84.mov"
+        encode.encode(dv_input, dv_output, "22")
+        dv_validation = dv_output.with_suffix(".validation").read_text(encoding="ascii").split()
+        assert dv_validation == ["hlg", hashlib.sha256(dv_output.read_bytes()).hexdigest()], dv_validation
+        assert encode.has_dolby_vision(dv_output, encode.single_video(encode.probe(dv_output)))
+        print("SMOKE PASS dovi-8.4 (.mov)", flush=True)
+
 
 if __name__ == "__main__":
     run_smoke_tests()

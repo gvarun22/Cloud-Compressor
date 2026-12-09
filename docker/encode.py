@@ -292,6 +292,18 @@ def extract_dovi_rpu(input_path, rpu_path):
     require(rpu_path.exists() and rpu_path.stat().st_size > 0, "Failed to extract Dolby Vision RPU")
 
 
+def inject_dovi_rpu(encoded_path, rpu_path, dv_hevc_path):
+    annexb = dv_hevc_path.with_name("encoded.hevc")
+    try:
+        run("ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(encoded_path),
+            "-map", "0:v:0", "-c:v", "copy", "-bsf:v", "hevc_mp4toannexb", "-f", "hevc", str(annexb))
+        run("dovi_tool", "inject-rpu", "-i", str(annexb), "--rpu-in", str(rpu_path), "-o", str(dv_hevc_path))
+    finally:
+        if annexb.exists():
+            annexb.unlink()
+    require(dv_hevc_path.exists() and dv_hevc_path.stat().st_size > 0, "Failed to inject Dolby Vision RPU")
+
+
 def encode(input_path, output_path, crf):
     source = probe(input_path)
     video = single_video(source)
@@ -313,44 +325,55 @@ def encode(input_path, output_path, crf):
         if video.get(key) not in (None, "unknown", "unspecified"):
             options.extend((flag, video[key]))
 
-    x265_params = []
     if mode == "pq" and video.get("pix_fmt") in ("yuv420p10le", "yuv420p10be"):
-        x265_params.append("hdr-opt=1")
+        options.extend(("-x265-params", "hdr-opt=1"))
 
     rpu_path = output_path.with_suffix(".rpu.bin")
+    dv_hevc_path = output_path.with_suffix(".dv.hevc")
     try:
         if dovi:
             print("Extracting Dolby Vision RPU with dovi_tool", flush=True)
             extract_dovi_rpu(input_path, rpu_path)
-            dv_profile = "8.4" if mode == "hlg" else "8.1"
-            x265_params.extend((
-                "dolby-vision-profile={}".format(dv_profile),
-                "dolby-vision-rpu={}".format(rpu_path),
-                "vbv-bufsize=40000",
-                "vbv-maxrate=40000",
-            ))
-
-        if x265_params:
-            options.extend(("-x265-params", ":".join(x265_params)))
 
         run("ffmpeg", "-nostdin", "-v", "warning", "-xerror",
             "-i", str(input_path), "-map", "0:v:0", "-map", "0:a?",
             "-c:v", "libx265", "-crf", crf, "-preset", "veryfast", "-tag:v", "hvc1",
             "-pix_fmt", "yuv420p10le", *options, "-c:a", "copy", str(output_path))
-    finally:
-        if rpu_path.exists():
-            rpu_path.unlink()
 
-    if tracks or dovi:
-        print("Remuxing with MP4Box (Apple timed metadata / Dolby Vision box)", flush=True)
-        merged = output_path.with_name("merged" + output_path.suffix)
-        args = ["MP4Box", "-add", str(output_path)]
-        for track_id in track_ids:
-            args.extend(("-add", "{}#{}".format(input_path, track_id)))
-        if output_path.suffix.lower() == ".mov":
-            args.extend(("-brand", "qt  "))
-        run(*args, "-new", str(merged))
-        merged.replace(output_path)
+        if dovi:
+            print("Injecting Dolby Vision RPU with dovi_tool", flush=True)
+            inject_dovi_rpu(output_path, rpu_path, dv_hevc_path)
+            encoded_info = probe(output_path)
+            encoded_video = single_video(encoded_info)
+            fps = encoded_video.get("avg_frame_rate") or encoded_video.get("r_frame_rate") or "30/1"
+            if fps in ("0/0", "0/1"):
+                fps = encoded_video.get("r_frame_rate") or "30/1"
+            dv_profile = "8.4" if mode == "hlg" else "8.1"
+            merged = output_path.with_name("merged" + output_path.suffix)
+            args = ["MP4Box", "-add", "{}:fps={}:dvp={}".format(dv_hevc_path, fps, dv_profile)]
+            for audio_stream in streams(encoded_info, "audio"):
+                audio_id = int(audio_stream["id"], 0)
+                args.extend(("-add", "{}#{}".format(output_path, audio_id)))
+            for track_id in track_ids:
+                args.extend(("-add", "{}#{}".format(input_path, track_id)))
+            if output_path.suffix.lower() == ".mov":
+                args.extend(("-brand", "qt  "))
+            run(*args, "-new", str(merged))
+            merged.replace(output_path)
+        elif tracks:
+            print("Restoring Apple timed metadata with MP4Box", flush=True)
+            merged = output_path.with_name("merged" + output_path.suffix)
+            args = ["MP4Box", "-add", str(output_path)]
+            for track_id in track_ids:
+                args.extend(("-add", "{}#{}".format(input_path, track_id)))
+            if output_path.suffix.lower() == ".mov":
+                args.extend(("-brand", "qt  "))
+            run(*args, "-new", str(merged))
+            merged.replace(output_path)
+    finally:
+        for temp_file in (rpu_path, dv_hevc_path):
+            if temp_file.exists():
+                temp_file.unlink()
 
     run("exiftool", "-overwrite_original", "-TagsFromFile", str(input_path),
         "-Keys:all>Keys:all", "-VideoKeys:all>VideoKeys:all", "-AudioKeys:all>AudioKeys:all",
