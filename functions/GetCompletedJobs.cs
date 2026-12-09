@@ -53,13 +53,13 @@ public class GetCompletedJobs(BlobServiceClient blobService, TableServiceClient 
         foreach (var job in readyJobs)
         {
             // Withhold deletion IDs for legacy encodes and clients without download validation.
-            var sha256 = job.GetInt32("validationVersion") == 1 ? job.GetString("outputSha256") : null;
+            var validationVersion = job.GetInt32("validationVersion");
+            var sha256 = validationVersion == 1 ? job.GetString("outputSha256") : null;
             var colorMode = job.GetString("colorMode");
             var originalSize = job.GetInt64("originalSizeBytes") ?? 0L;
             var compressedSize = job.GetInt64("compressedSizeBytes") ?? 0L;
-            var canReplaceOriginal = validatesDownloads && sha256 != null &&
-                                     colorMode is "sdr" or "pq" or "hlg" &&
-                                     compressedSize > 0 && compressedSize < originalSize;
+            var canReplaceOriginal = CanReplaceOriginal(
+                validatesDownloads, validationVersion, sha256, colorMode, originalSize, compressedSize);
             var blobName   = job.GetString("outputBlobName")!;
             var outputBlob = blobService.GetBlobContainerClient("output").GetBlobClient(blobName);
 
@@ -154,4 +154,14 @@ public class GetCompletedJobs(BlobServiceClient blobService, TableServiceClient 
 
         return new OkObjectResult(results);
     }
+
+    internal static bool CanReplaceOriginal(
+        bool validatesDownloads, int? validationVersion, string? outputSha256,
+        string? colorMode, long originalSize, long compressedSize) =>
+        validatesDownloads &&
+        validationVersion == 1 &&
+        !string.IsNullOrEmpty(outputSha256) &&
+        colorMode is "sdr" or "pq" or "hlg" &&
+        compressedSize > 0 &&
+        compressedSize < originalSize;
 }

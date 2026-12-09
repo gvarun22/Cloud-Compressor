@@ -12,3 +12,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY encode.py /usr/local/bin/encode.py
+COPY test_encode.py smoke_test.py /tmp/
+RUN PYTHONPATH=/usr/local/bin python3 -B -m unittest discover -s /tmp -p 'test_*.py' -v \
+    && python3 -B /tmp/smoke_test.py \
+    && rm -f /tmp/test_encode.py /tmp/smoke_test.py

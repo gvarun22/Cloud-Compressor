@@ -28,14 +28,14 @@ public class AcknowledgeJob(BlobServiceClient blobService, TableServiceClient ta
         var status = job.GetString("status");
         if (status == "retrieved")
             return new OkObjectResult($"Job {jobId} already acknowledged");
-        if (status != "ready" && status != "failed" && status != "no_gain" && status != "permanent_failure")
+        if (!CanAcknowledgeStatus(status))
             return new ObjectResult($"Job {jobId} is in status '{status}', expected ready/failed/no_gain/permanent_failure")
                 { StatusCode = (int)HttpStatusCode.Conflict };
 
         // Only 'ready' jobs have an output blob to clean up; failed/no_gain/permanent_failure
         // already had their input + output blobs deleted by Collect-Jobs.
         var outputBlobName = job.GetString("outputBlobName");
-        if (status == "ready" && !string.IsNullOrEmpty(outputBlobName))
+        if (ShouldDeleteOutputBlob(status, outputBlobName))
         {
             try { await blobService.GetBlobContainerClient("output")
                     .GetBlobClient(outputBlobName).DeleteAsync(); }
@@ -51,4 +51,10 @@ public class AcknowledgeJob(BlobServiceClient blobService, TableServiceClient ta
 
         return new OkObjectResult($"Job {jobId} acknowledged");
     }
+
+    internal static bool CanAcknowledgeStatus(string? status) =>
+        status is "ready" or "failed" or "no_gain" or "permanent_failure";
+
+    internal static bool ShouldDeleteOutputBlob(string? status, string? outputBlobName) =>
+        status == "ready" && !string.IsNullOrEmpty(outputBlobName);
 }

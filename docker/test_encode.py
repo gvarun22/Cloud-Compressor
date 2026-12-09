@@ -125,6 +125,49 @@ class EncoderValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "lost or shifted"):
             encode.verify_metadata_tracks(expected, stretched)
 
+    def test_missing_compression_marker_fails_validation(self):
+        video = {"codec_type": "video", "width": 1280, "height": 720}
+        info = {"format": {"duration": "5.00"}, "streams": [video]}
+        with patch("encode.tags", return_value={"QuickTime:Comment": "unrelated"}), patch("encode.run"):
+            with self.assertRaisesRegex(ValueError, "Compression marker missing"):
+                encode.validate(info, Path("output.mov"), info, {}, "cloudcompressor:v1:crf22:2026-12-09T00:00:00Z")
+
+    def test_changed_color_transfer_fails_validation(self):
+        source = {"format": {"duration": "5.00"},
+                  "streams": [{"codec_type": "video", "width": 1280, "height": 720,
+                               "color_primaries": "bt2020", "color_transfer": "arib-std-b67"}]}
+        output = {"format": {"duration": "5.00"},
+                  "streams": [{"codec_type": "video", "width": 1280, "height": 720,
+                               "color_primaries": "bt2020", "color_transfer": "bt709"}]}
+        with self.assertRaisesRegex(ValueError, "Video color_transfer changed"):
+            encode.validate(source, Path("output.mov"), output, {}, "marker")
+
+    def test_wrong_rotated_dimensions_fails_validation(self):
+        source = {"format": {"duration": "5.00"},
+                  "streams": [{"codec_type": "video", "width": 1920, "height": 1080,
+                               "tags": {"rotate": "90"}}]}
+        output = {"format": {"duration": "5.00"},
+                  "streams": [{"codec_type": "video", "width": 1920, "height": 1080}]}
+        with self.assertRaisesRegex(ValueError, "Displayed dimensions or orientation changed"):
+            encode.validate(source, Path("output.mov"), output, {}, "marker")
+
+    def test_failed_validation_does_not_write_validation_artifact(self):
+        video = {"codec_type": "video", "codec_name": "hevc", "width": 1280, "height": 720,
+                 "color_primaries": "bt709", "color_transfer": "bt709"}
+        info = {"format": {"duration": "5.00"}, "streams": [video]}
+        with tempfile.TemporaryDirectory() as directory:
+            inp = Path(directory) / "in.mov"
+            out = Path(directory) / "out.mov"
+            inp.write_bytes(b"fake")
+            out.write_bytes(b"fake")
+            with patch("encode.probe", return_value=info), \
+                 patch("encode.tags", return_value={}), \
+                 patch("encode.run"), \
+                 patch("encode.validate", side_effect=ValueError("corrupt decode")):
+                with self.assertRaisesRegex(ValueError, "corrupt decode"):
+                    encode.encode(inp, out, "22")
+            self.assertFalse(out.with_suffix(".validation").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

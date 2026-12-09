@@ -121,9 +121,7 @@ public class CollectJobs(BlobServiceClient blobService, TableServiceClient table
             var outputSize = properties.ContentLength;
             if (outputSize == 0) throw new Exception("Output blob is empty");
             var metadata = properties.Metadata;
-            if (!metadata.TryGetValue("validationversion", out var version) || version != "1" ||
-                !metadata.TryGetValue("colormode", out var mode) || mode is not ("sdr" or "pq" or "hlg") ||
-                !metadata.TryGetValue("sha256", out var sha256) || sha256.Length != 64 || !sha256.All(Uri.IsHexDigit))
+            if (!TryParseValidationMetadata(metadata, out var mode, out var sha256))
             {
                 await HandleFailure(job, aci, "Encoder output has no valid validation record", log);
                 return;
@@ -136,7 +134,7 @@ public class CollectJobs(BlobServiceClient blobService, TableServiceClient table
             // If encoding didn't reduce the file size, discard the output — no point replacing
             // the original with a larger or equal file. Mark no_gain so the iOS app acknowledges
             // and permanently skips the original without downloading anything.
-            if (originalSize > 0 && outputSize >= originalSize)
+            if (ShouldDiscardNoGain(originalSize, outputSize))
             {
                 log.LogWarning("Job {jobId}: output ({out} bytes) >= original ({orig} bytes) — discarding.",
                     jobId, outputSize, originalSize);
@@ -256,4 +254,24 @@ public class CollectJobs(BlobServiceClient blobService, TableServiceClient table
         };
         await _table.UpdateEntityAsync(update, ETag.All, TableUpdateMode.Merge);
     }
+
+    internal static bool TryParseValidationMetadata(
+        IDictionary<string, string> metadata, out string colorMode, out string sha256)
+    {
+        colorMode = "";
+        sha256 = "";
+        if (!metadata.TryGetValue("validationversion", out var version) || version != "1")
+            return false;
+        if (!metadata.TryGetValue("colormode", out var mode) || mode is not ("sdr" or "pq" or "hlg"))
+            return false;
+        if (!metadata.TryGetValue("sha256", out var hash) || hash.Length != 64 || !hash.All(Uri.IsHexDigit))
+            return false;
+
+        colorMode = mode;
+        sha256 = hash;
+        return true;
+    }
+
+    internal static bool ShouldDiscardNoGain(long originalSize, long outputSize) =>
+        originalSize > 0 && outputSize >= originalSize;
 }

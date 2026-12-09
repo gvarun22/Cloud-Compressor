@@ -26,4 +26,7 @@
       <CopyToOutputDirectory>Always</CopyToOutputDirectory>
     </Content>
   </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="CloudCompressor.Tests" />
+  </ItemGroup>
 </Project>
