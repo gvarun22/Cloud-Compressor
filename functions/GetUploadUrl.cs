@@ -42,6 +42,20 @@ public class GetUploadUrl(BlobServiceClient blobService, TableServiceClient tabl
         if (!AllowedExtensions.Contains(ext))
             return new BadRequestObjectResult($"Unsupported extension: {ext}");
 
+        await _table.CreateIfNotExistsAsync();
+
+        if (!string.IsNullOrEmpty(photoId))
+        {
+            var escapedPhotoId = photoId.Replace("'", "''");
+            await foreach (var existing in _table.QueryAsync<TableEntity>(
+                filter: $"PartitionKey eq 'jobs' and photoId eq '{escapedPhotoId}'",
+                select: new[] { "status" }))
+            {
+                if (IsActiveJobStatus(existing.GetString("status")))
+                    return new ConflictObjectResult($"An active job already exists for photoId '{photoId}'");
+            }
+        }
+
         var jobId    = Convert.ToHexString(RandomNumberGenerator.GetBytes(4)).ToLower();
         var blobName = $"{jobId}.{ext}";
 
@@ -63,7 +77,6 @@ public class GetUploadUrl(BlobServiceClient blobService, TableServiceClient tabl
             Sas = sasBuilder.ToSasQueryParameters(delegationKey, _saName)
         }.ToUri();
 
-        await _table.CreateIfNotExistsAsync();
         await _table.AddEntityAsync(new TableEntity("jobs", jobId)
         {
             ["status"]            = "pending",
@@ -79,4 +92,7 @@ public class GetUploadUrl(BlobServiceClient blobService, TableServiceClient tabl
 
         return new OkObjectResult(new { uploadUrl = uploadUri.ToString(), jobId });
     }
+
+    internal static bool IsActiveJobStatus(string? status) =>
+        status is "pending" or "submitted" or "processing" or "ready";
 }

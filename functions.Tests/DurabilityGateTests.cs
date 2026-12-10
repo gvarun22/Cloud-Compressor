@@ -132,4 +132,19 @@ public class DurabilityGateTests
         Assert.Equal(new[] { "h3_only", "IMG_002.MOV" }, videoKeys);
         Assert.Equal(new[] { "h3_only", "h2_comp", "h2_orig" }, thumbprints);
     }
+
+    [Theory]
+    [InlineData("pending", true)]
+    [InlineData("submitted", true)]
+    [InlineData("processing", true)]
+    [InlineData("ready", true)]
+    [InlineData("retrieved", false)]
+    [InlineData("failed", false)]
+    [InlineData("no_gain", false)]
+    [InlineData("permanent_failure", false)]
+    [InlineData(null, false)]
+    public void GetUploadUrl_IdentifiesActiveJobStatusesToPreventDuplicates(string? status, bool expected)
+    {
+        Assert.Equal(expected, GetUploadUrl.IsActiveJobStatus(status));
+    }
 }

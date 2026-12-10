@@ -53,6 +53,7 @@ final class SyncEngine {
     // Called on app open — pulls remote hash state, downloads completed jobs.
     func downloadOnly() async {
         guard !isRunning else { return }
+        status = .running("Syncing…")
         await pullRemoteHashes()
         await downloadPhase()
         await pushPendingHashes()
@@ -61,8 +62,11 @@ final class SyncEngine {
 
     // Called by Upload Batch button and background task — uploads a batch, no downloads.
     func startUploadBatch() {
-        guard !isRunning else { return }
-        syncTask = Task { await uploadBatch() }
+        guard !isRunning, syncTask == nil else { return }
+        syncTask = Task {
+            defer { syncTask = nil }
+            await uploadBatch()
+        }
     }
 
     func cancelSync() {
@@ -75,6 +79,7 @@ final class SyncEngine {
 
     func uploadBatch() async {
         guard !isRunning else { return }
+        status = .running("Starting upload batch…")
         uploadStates = [:]
         uploadFilenames = [:]
         // Pull the latest remote hashes before doing dedup — otherwise a fresh install
@@ -514,6 +519,12 @@ final class SyncEngine {
                 }
             }
 
+            await MainActor.run {
+                SyncEngine.shared.uploadStates[hash] = .done(Date())
+                Settings.shared.markProcessedLocal(localId)
+            }
+        } catch AzureService.AzureError.httpError(409) {
+            // Another concurrent upload or Shortcut already queued this exact video.
             await MainActor.run {
                 SyncEngine.shared.uploadStates[hash] = .done(Date())
                 Settings.shared.markProcessedLocal(localId)
