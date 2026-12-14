@@ -1,4 +1,5 @@
 import hashlib
+import struct
 import subprocess
 import sys
 import tempfile
@@ -96,19 +97,24 @@ def run_smoke_tests():
             "MP4Box", "-add", "{}:fps=24:dvp=8.4".format(dv_hevc),
             "-add", str(dv_audio), "-brand", "qt  ", "-new", str(dv_input),
         ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # Attach Apple TN3145 16-byte 'amve' box (314 lux indoor, D65 white point) to input.
+        amve_box = struct.pack(">I4sIHH", 16, b"amve", 3140000, 15635, 16450)
+        encode.restore_hdr_sample_boxes(dv_input, {b"amve": amve_box}, force_hvc1=True)
+
         dv_output = root / "out-dv84.mov"
         encode.encode(dv_input, dv_output, "22")
         dv_validation = dv_output.with_suffix(".validation").read_text(encoding="ascii").split()
         assert dv_validation == ["hlg", hashlib.sha256(dv_output.read_bytes()).hexdigest()], dv_validation
         dv_video = encode.single_video(encode.probe(dv_output))
-        assert dv_video.get("codec_tag_string") in ("hvc1", "dvh1"), dv_video.get("codec_tag_string")
+        assert dv_video.get("codec_tag_string") == "hvc1", dv_video.get("codec_tag_string")
+        assert encode.extract_hdr_sample_boxes(dv_output).get(b"amve") == amve_box
         assert encode.has_dolby_vision(dv_output, dv_video)
         assert encode.sync_keyframe_count(dv_output) >= 2
         subprocess.run([
             "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-err_detect", "explode",
             "-ss", "2.5", "-i", str(dv_output), "-frames:v", "5", "-f", "null", "-",
         ], check=True)
-        print("SMOKE PASS dovi-8.4 (.mov, closed-GOP seekable)", flush=True)
+        print("SMOKE PASS dovi-8.4 (.mov, hvc1 + amve + closed-GOP seekable)", flush=True)
 
 
 if __name__ == "__main__":

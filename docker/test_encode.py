@@ -206,6 +206,60 @@ class EncoderValidationTests(unittest.TestCase):
             self.assertEqual(nalus[1], b"\x00\x00\x00\x01\x19AAA")
             self.assertEqual(nalus[2], b"\x00\x00\x00\x01\x19BBB")
 
+    def test_restore_hdr_sample_boxes_injects_amve_flips_dvh1_to_hvc1_and_shifts_faststart_stco(self):
+        def box(kind, payload):
+            return struct.pack(">I4s", 8 + len(payload), kind) + payload
+
+        amve = struct.pack(">I4sIHH", 16, b"amve", 3140000, 15635, 16450)
+        hvcc = box(b"hvcC", b"\x01" * 12)
+        vse = box(b"dvh1", bytes(78) + hvcc)
+        stsd = box(b"stsd", bytes(4) + struct.pack(">I", 1) + vse)
+        # Initially imagine moov starts at 0 and mdat payload sits at offset 300.
+        stco = box(b"stco", bytes(4) + struct.pack(">II", 1, 300))
+        stbl = box(b"stbl", stsd + stco)
+        minf = box(b"minf", box(b"vmhd", bytes(12)) + stbl)
+        trak = box(b"trak", box(b"mdia", minf))
+        moov = box(b"moov", trak)
+        mdat = box(b"mdat", b"\xaa" * 32)
+
+        with tempfile.TemporaryDirectory() as directory:
+            mov = Path(directory) / "faststart.mov"
+            mov.write_bytes(moov + mdat)
+            encode.restore_hdr_sample_boxes(mov, {b"amve": amve}, force_hvc1=True)
+            extracted = encode.extract_hdr_sample_boxes(mov)
+            self.assertEqual(extracted.get(b"amve"), amve)
+            patched_bytes = mov.read_bytes()
+            self.assertIn(b"hvc1", patched_bytes)
+            self.assertNotIn(b"dvh1", patched_bytes)
+            # Chunk offset 300 (> moov_start 0) must shift by +16 (len(amve)).
+            stco_idx = patched_bytes.index(b"stco")
+            shifted_offset = struct.unpack_from(">I", patched_bytes, stco_idx + 4 + 8)[0]
+            self.assertEqual(shifted_offset, 316)
+
+    def test_missing_amve_or_wrong_dv84_tag_fails_validation(self):
+        amve = struct.pack(">I4sIHH", 16, b"amve", 3140000, 15635, 16450)
+        dv84_dvh1 = {
+            "format": {"duration": "5.00"},
+            "streams": [{"codec_type": "video", "codec_name": "hevc", "codec_tag_string": "dvh1",
+                         "width": 1280, "height": 720, "color_primaries": "bt2020",
+                         "color_transfer": "arib-std-b67"}],
+        }
+        with patch("encode.has_dolby_vision", return_value=True):
+            with self.assertRaisesRegex(ValueError, "requires hvc1"):
+                encode.validate(dv84_dvh1, Path("output.mov"), dv84_dvh1, {}, "marker", expect_dovi=True)
+
+        dv84_hvc1 = {
+            "format": {"duration": "5.00"},
+            "streams": [{"codec_type": "video", "codec_name": "hevc", "codec_tag_string": "hvc1",
+                         "width": 1280, "height": 720, "color_primaries": "bt2020",
+                         "color_transfer": "arib-std-b67"}],
+        }
+        with patch("encode.has_dolby_vision", return_value=True), \
+             patch("encode.extract_hdr_sample_boxes", return_value={}):
+            with self.assertRaisesRegex(ValueError, "HDR sample box amve was lost"):
+                encode.validate(dv84_hvc1, Path("output.mov"), dv84_hvc1, {}, "marker",
+                                expect_dovi=True, expected_hdr_boxes={b"amve": amve})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -99,6 +99,204 @@ def mebx(info):
     return [stream for stream in info["streams"] if stream.get("codec_tag_string") == "mebx"]
 
 
+HDR_SAMPLE_BOXES = (b"amve", b"mdcv", b"clli")
+
+
+def iter_boxes_bytes(buf, start, end):
+    position = start
+    while position < end:
+        require(end - position >= 8, "Truncated ISO media box")
+        size, kind = struct.unpack_from(">I4s", buf, position)
+        header = 8
+        if size == 1:
+            require(end - position >= 16, "Truncated extended ISO media box")
+            size = struct.unpack_from(">Q", buf, position + 8)[0]
+            header = 16
+        elif size == 0:
+            size = end - position
+        require(header <= size <= end - position, "Invalid ISO media box size")
+        yield kind, position, position + header, position + size
+        position += size
+
+
+def extract_hdr_sample_boxes(path):
+    # Extract Apple/ISOBMFF HDR VisualSampleEntry extension boxes ('amve', 'mdcv', 'clli')
+    # without reading mdat into memory (Apple TN3145).
+    found = {}
+    file_size = path.stat().st_size
+    with path.open("rb") as file:
+        position = 0
+        while position < file_size:
+            require(file_size - position >= 8, "Truncated ISO media box")
+            file.seek(position)
+            size, kind = struct.unpack(">I4s", file.read(8))
+            header = 8
+            if size == 1:
+                require(file_size - position >= 16, "Truncated extended ISO media box")
+                size = struct.unpack(">Q", file.read(8))[0]
+                header = 16
+            elif size == 0:
+                size = file_size - position
+            require(header <= size <= file_size - position, "Invalid ISO media box size")
+            if kind == b"moov":
+                file.seek(position + header)
+                moov = file.read(size - header)
+                for t_kind, _, t_pay, t_end in iter_boxes_bytes(moov, 0, len(moov)):
+                    if t_kind != b"trak":
+                        continue
+                    for m_kind, _, m_pay, m_end in iter_boxes_bytes(moov, t_pay, t_end):
+                        if m_kind != b"mdia":
+                            continue
+                        for i_kind, _, i_pay, i_end in iter_boxes_bytes(moov, m_pay, m_end):
+                            if i_kind != b"minf":
+                                continue
+                            minf_children = list(iter_boxes_bytes(moov, i_pay, i_end))
+                            if not any(c[0] == b"vmhd" for c in minf_children):
+                                continue
+                            for s_kind, _, s_pay, s_end in minf_children:
+                                if s_kind != b"stbl":
+                                    continue
+                                for d_kind, _, d_pay, d_end in iter_boxes_bytes(moov, s_pay, s_end):
+                                    if d_kind != b"stsd" or d_end - d_pay < 16:
+                                        continue
+                                    entry_count = struct.unpack_from(">I", moov, d_pay + 4)[0]
+                                    if entry_count < 1:
+                                        continue
+                                    for _, _, vse_pay, vse_end in iter_boxes_bytes(moov, d_pay + 8, d_end):
+                                        if vse_end - vse_pay < 78:
+                                            break
+                                        for c_kind, c_start, _, c_end in iter_boxes_bytes(moov, vse_pay + 78, vse_end):
+                                            if c_kind in HDR_SAMPLE_BOXES and c_kind not in found:
+                                                found[c_kind] = bytes(moov[c_start:c_end])
+                                        break
+            position += size
+    return found
+
+
+def restore_hdr_sample_boxes(path, hdr_boxes, force_hvc1=False):
+    if not hdr_boxes and not force_hvc1:
+        return
+    file_size = path.stat().st_size
+    moov_loc = None
+    with path.open("rb") as file:
+        position = 0
+        while position < file_size:
+            require(file_size - position >= 8, "Truncated ISO media box")
+            file.seek(position)
+            size, kind = struct.unpack(">I4s", file.read(8))
+            header = 8
+            if size == 1:
+                require(file_size - position >= 16, "Truncated extended ISO media box")
+                size = struct.unpack(">Q", file.read(8))[0]
+                header = 16
+            elif size == 0:
+                size = file_size - position
+            require(header <= size <= file_size - position, "Invalid ISO media box size")
+            if kind == b"moov":
+                require(moov_loc is None, "Multiple moov boxes are not supported")
+                file.seek(position)
+                old_moov = file.read(size)
+                moov_loc = (position, header, position + size, old_moov)
+            position += size
+
+    require(moov_loc is not None, "Missing moov box in output file")
+    moov_start, moov_header, moov_end, old_moov = moov_loc
+
+    def pack_box(kind, payload):
+        return struct.pack(">I4s", 8 + len(payload), kind) + payload
+
+    def rebuild_stsd(payload):
+        require(len(payload) >= 16, "Truncated video stsd box")
+        entries_out = bytearray()
+        first = True
+        for vse_kind, vse_start, vse_pay, vse_end in iter_boxes_bytes(payload, 8, len(payload)):
+            if first and vse_end - vse_pay >= 78:
+                first = False
+                new_kind = b"hvc1" if (force_hvc1 and vse_kind == b"dvh1") else vse_kind
+                existing = {c_kind for c_kind, _, _, _ in iter_boxes_bytes(payload, vse_pay + 78, vse_end)}
+                extra = b"".join(hdr_boxes[tag] for tag in HDR_SAMPLE_BOXES
+                                 if tag in hdr_boxes and tag not in existing)
+                entries_out.extend(pack_box(new_kind, payload[vse_pay:vse_end] + extra))
+            else:
+                entries_out.extend(payload[vse_start:vse_end])
+        return payload[:8] + bytes(entries_out)
+
+    def rebuild_container(buf, start, end, path_tags):
+        out = bytearray()
+        children = list(iter_boxes_bytes(buf, start, end))
+        is_video_minf = path_tags == (b"moov", b"trak", b"mdia", b"minf") and any(
+            c[0] == b"vmhd" for c in children
+        )
+        for kind, b_start, b_pay, b_end in children:
+            if path_tags == (b"moov",) and kind == b"trak":
+                out.extend(pack_box(kind, rebuild_container(buf, b_pay, b_end, path_tags + (kind,))))
+            elif path_tags == (b"moov", b"trak") and kind == b"mdia":
+                out.extend(pack_box(kind, rebuild_container(buf, b_pay, b_end, path_tags + (kind,))))
+            elif path_tags == (b"moov", b"trak", b"mdia") and kind == b"minf":
+                out.extend(pack_box(kind, rebuild_container(buf, b_pay, b_end, path_tags + (kind,))))
+            elif is_video_minf and kind == b"stbl":
+                stbl_out = bytearray()
+                for s_kind, s_start, s_pay, s_end in iter_boxes_bytes(buf, b_pay, b_end):
+                    if s_kind == b"stsd":
+                        stbl_out.extend(pack_box(s_kind, rebuild_stsd(buf[s_pay:s_end])))
+                    else:
+                        stbl_out.extend(buf[s_start:s_end])
+                out.extend(pack_box(kind, bytes(stbl_out)))
+            else:
+                out.extend(buf[b_start:b_end])
+        return bytes(out)
+
+    rebuilt_payload = rebuild_container(old_moov, moov_header, len(old_moov), (b"moov",))
+    new_moov = bytearray(pack_box(b"moov", rebuilt_payload))
+    delta = len(new_moov) - len(old_moov)
+    if delta == 0 and bytes(new_moov) == old_moov:
+        return
+
+    if delta != 0:
+        def shift_chunk_offsets(buf, start, end):
+            for kind, _, b_pay, b_end in iter_boxes_bytes(buf, start, end):
+                if kind in (b"trak", b"mdia", b"minf", b"stbl"):
+                    shift_chunk_offsets(buf, b_pay, b_end)
+                elif kind == b"stco":
+                    require(b_end - b_pay >= 8, "Truncated stco box")
+                    count = struct.unpack_from(">I", buf, b_pay + 4)[0]
+                    require(b_end - b_pay >= 8 + count * 4, "Truncated stco entries")
+                    for idx in range(count):
+                        pos = b_pay + 8 + idx * 4
+                        val = struct.unpack_from(">I", buf, pos)[0]
+                        if val > moov_start:
+                            updated = val + delta
+                            require(0 <= updated <= 0xFFFFFFFF, "32-bit stco overflow after moov update")
+                            struct.pack_into(">I", buf, pos, updated)
+                elif kind == b"co64":
+                    require(b_end - b_pay >= 8, "Truncated co64 box")
+                    count = struct.unpack_from(">I", buf, b_pay + 4)[0]
+                    require(b_end - b_pay >= 8 + count * 8, "Truncated co64 entries")
+                    for idx in range(count):
+                        pos = b_pay + 8 + idx * 8
+                        val = struct.unpack_from(">Q", buf, pos)[0]
+                        if val > moov_start:
+                            updated = val + delta
+                            require(updated >= 0, "Invalid co64 offset after moov update")
+                            struct.pack_into(">Q", buf, pos, updated)
+
+        shift_chunk_offsets(new_moov, 8, len(new_moov))
+
+    patched = path.with_name("patched" + path.suffix)
+    with path.open("rb") as src, patched.open("wb") as dst:
+        remaining = moov_start
+        while remaining > 0:
+            chunk = src.read(min(1024 * 1024, remaining))
+            require(chunk, "Unexpected EOF before moov")
+            dst.write(chunk)
+            remaining -= len(chunk)
+        dst.write(new_moov)
+        src.seek(moov_end)
+        for chunk in iter(lambda: src.read(1024 * 1024), b""):
+            dst.write(chunk)
+    patched.replace(path)
+
+
 def metadata_track_ids(path):
     # Older Ubuntu ffprobe omits MOV track IDs. Read the actual tkhd IDs instead
     # of guessing index + 1; IDs need not be sequential. Walk boxes without loading mdat.
@@ -235,7 +433,7 @@ def pixel_aspect(video):
     return Fraction(ratio.replace(":", "/")) if ratio not in (None, "N/A", "0:1") else Fraction(1)
 
 
-def validate(source, result, output_info, original_tags, marker, expect_dovi=False):
+def validate(source, result, output_info, original_tags, marker, expect_dovi=False, expected_hdr_boxes=None):
     source_audio, output_audio = streams(source, "audio"), streams(output_info, "audio")
     require(len(source_audio) == len(output_audio), "Audio stream count changed")
     for before, after, label in [
@@ -265,6 +463,13 @@ def validate(source, result, output_info, original_tags, marker, expect_dovi=Fal
             require(value == encoded.get(key), "Video {} changed".format(key))
     if expect_dovi:
         require(has_dolby_vision(result, encoded), "Dolby Vision metadata was lost")
+        if video.get("color_transfer") == "arib-std-b67":
+            require(codec_tag == "hvc1", "Dolby Vision Profile 8.4 requires hvc1 sample entry")
+    if expected_hdr_boxes:
+        actual_hdr_boxes = extract_hdr_sample_boxes(result)
+        for box_tag, raw_box in expected_hdr_boxes.items():
+            require(actual_hdr_boxes.get(box_tag) == raw_box,
+                    "HDR sample box {} was lost or changed".format(box_tag.decode("ascii")))
     source_aspect = pixel_aspect(video)
     require((1 / source_aspect if rotated else source_aspect) == pixel_aspect(encoded),
             "Display aspect ratio changed")
@@ -376,9 +581,10 @@ def encode(input_path, output_path, crf):
                 for stream in source["streams"]), "Source has tracks this encoder cannot preserve")
     track_ids = metadata_track_ids(input_path) if tracks else []
     require(len(track_ids) == len(tracks), "Could not identify every Apple metadata track")
+    hdr_boxes = extract_hdr_sample_boxes(input_path) if mode in ("hlg", "pq") else {}
     original_tags = tags(input_path)
-    print("Color mode: {}; Dolby Vision: {}; Apple metadata tracks: {}".format(
-        mode, dovi, len(tracks)), flush=True)
+    print("Color mode: {}; Dolby Vision: {}; Apple metadata tracks: {}; HDR sample boxes: {}".format(
+        mode, dovi, len(tracks), [k.decode("ascii") for k in hdr_boxes]), flush=True)
 
     options = []
     for key, flag in (("color_primaries", "-color_primaries"), ("color_transfer", "-color_trc"),
@@ -387,8 +593,9 @@ def encode(input_path, output_path, crf):
             options.extend((flag, video[key]))
 
     # Closed-GOP IDR keyframes every ~2s ensure MP4Box/QuickTime populate stss sync
-    # samples throughout the clip so scrubbing in Apple Photos never freezes video.
-    x265_params = ["open-gop=0", "keyint=60", "min-keyint=30"]
+    # samples throughout the clip; aq-mode=3 biases bits to dark/shadow regions (e.g.
+    # face shadows) and psy-rd=1.0 prevents harsh skin micro-contrast exaggeration.
+    x265_params = ["open-gop=0", "keyint=60", "min-keyint=30", "aq-mode=3", "psy-rd=1.0"]
     if mode == "pq" and video.get("pix_fmt") in ("yuv420p10le", "yuv420p10be"):
         x265_params.append("hdr-opt=1")
     options.extend(("-x265-params", ":".join(x265_params)))
@@ -456,11 +663,13 @@ def encode(input_path, output_path, crf):
     marker = "cloudcompressor:v1:crf{}:{}".format(
         crf, datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
     run("exiftool", "-overwrite_original", "-Comment=" + marker, str(output_path))
+    restore_hdr_sample_boxes(output_path, hdr_boxes, force_hvc1=(dovi and mode == "hlg"))
     final = probe(output_path)
     expected = [track_signature(input_path, track) for track in tracks]
     actual = [track_signature(output_path, track) for track in mebx(final)]
     verify_metadata_tracks(expected, actual)
-    validate(source, output_path, final, original_tags, marker, expect_dovi=dovi)
+    validate(source, output_path, final, original_tags, marker,
+             expect_dovi=dovi, expected_hdr_boxes=hdr_boxes)
     verify_seekable_keyframes(output_path, float(final["format"]["duration"]))
 
     digest = hashlib.sha256()
