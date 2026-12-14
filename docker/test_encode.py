@@ -82,7 +82,7 @@ class EncoderValidationTests(unittest.TestCase):
             encode.validate(source, Path("output.mov"), output, {}, "marker")
 
     def test_unwritable_apple_key_is_ignored_but_timezone_date_is_enforced(self):
-        video = {"codec_type": "video", "width": 1280, "height": 720}
+        video = {"codec_type": "video", "codec_tag_string": "hvc1", "width": 1280, "height": 720}
         info = {"format": {"duration": "5.00"}, "streams": [video]}
         original_tags = {
             "Keys:CreationDate": "2026:11:21 18:30:00+05:30",
@@ -126,7 +126,7 @@ class EncoderValidationTests(unittest.TestCase):
             encode.verify_metadata_tracks(expected, stretched)
 
     def test_missing_compression_marker_fails_validation(self):
-        video = {"codec_type": "video", "width": 1280, "height": 720}
+        video = {"codec_type": "video", "codec_tag_string": "hvc1", "width": 1280, "height": 720}
         info = {"format": {"duration": "5.00"}, "streams": [video]}
         with patch("encode.tags", return_value={"QuickTime:Comment": "unrelated"}), patch("encode.run"):
             with self.assertRaisesRegex(ValueError, "Compression marker missing"):
@@ -134,20 +134,20 @@ class EncoderValidationTests(unittest.TestCase):
 
     def test_changed_color_transfer_fails_validation(self):
         source = {"format": {"duration": "5.00"},
-                  "streams": [{"codec_type": "video", "width": 1280, "height": 720,
+                  "streams": [{"codec_type": "video", "codec_tag_string": "hvc1", "width": 1280, "height": 720,
                                "color_primaries": "bt2020", "color_transfer": "arib-std-b67"}]}
         output = {"format": {"duration": "5.00"},
-                  "streams": [{"codec_type": "video", "width": 1280, "height": 720,
+                  "streams": [{"codec_type": "video", "codec_tag_string": "hvc1", "width": 1280, "height": 720,
                                "color_primaries": "bt2020", "color_transfer": "bt709"}]}
         with self.assertRaisesRegex(ValueError, "Video color_transfer changed"):
             encode.validate(source, Path("output.mov"), output, {}, "marker")
 
     def test_wrong_rotated_dimensions_fails_validation(self):
         source = {"format": {"duration": "5.00"},
-                  "streams": [{"codec_type": "video", "width": 1920, "height": 1080,
+                  "streams": [{"codec_type": "video", "codec_tag_string": "hvc1", "width": 1920, "height": 1080,
                                "tags": {"rotate": "90"}}]}
         output = {"format": {"duration": "5.00"},
-                  "streams": [{"codec_type": "video", "width": 1920, "height": 1080}]}
+                  "streams": [{"codec_type": "video", "codec_tag_string": "hvc1", "width": 1920, "height": 1080}]}
         with self.assertRaisesRegex(ValueError, "Displayed dimensions or orientation changed"):
             encode.validate(source, Path("output.mov"), output, {}, "marker")
 
@@ -169,12 +169,42 @@ class EncoderValidationTests(unittest.TestCase):
             self.assertFalse(out.with_suffix(".validation").exists())
 
     def test_lost_dolby_vision_metadata_fails_validation(self):
-        video = {"codec_type": "video", "codec_name": "hevc", "width": 1280, "height": 720,
+        video = {"codec_type": "video", "codec_name": "hevc", "codec_tag_string": "dvh1",
+                 "width": 1280, "height": 720,
                  "color_primaries": "bt2020", "color_transfer": "arib-std-b67"}
         info = {"format": {"duration": "5.00"}, "streams": [video]}
         with patch("encode.has_dolby_vision", return_value=False):
             with self.assertRaisesRegex(ValueError, "Dolby Vision metadata was lost"):
                 encode.validate(info, Path("output.mov"), info, {}, "marker", expect_dovi=True)
+
+    def test_hev1_codec_tag_fails_validation_while_dvh1_passes(self):
+        bad = {"format": {"duration": "5.00"},
+               "streams": [{"codec_type": "video", "codec_tag_string": "hev1", "width": 1280, "height": 720}]}
+        with self.assertRaisesRegex(ValueError, "Unsupported Apple HEVC codec tag"):
+            encode.validate(bad, Path("output.mov"), bad, {}, "marker")
+
+        dvh1 = {"format": {"duration": "5.00"},
+                "streams": [{"codec_type": "video", "codec_tag_string": "dvh1", "width": 1280, "height": 720}]}
+        with patch("encode.tags", return_value={"QuickTime:Comment": "marker"}), patch("encode.run"):
+            encode.validate(dvh1, Path("output.mov"), dvh1, {}, "marker")
+
+    def test_open_gop_single_keyframe_in_long_clip_fails_seek_validation(self):
+        with patch("encode.sync_keyframe_count", return_value=1):
+            with self.assertRaisesRegex(ValueError, "lacks seekable IDR keyframes"):
+                encode.verify_seekable_keyframes(Path("output.mov"), 8.0)
+
+    def test_align_dovi_rpus_resamples_vfr_rpus_to_match_cfr_frames(self):
+        with tempfile.TemporaryDirectory() as directory:
+            rpu = Path(directory) / "test.rpu.bin"
+            rpu.write_bytes(b"\x00\x00\x00\x01\x19AAA\x00\x00\x00\x01\x19BBB")
+            pts_by_path = {Path("in.mov"): [0.0, 1.0], Path("out.mov"): [0.0, 0.2, 0.9]}
+            with patch("encode.packet_timestamps", side_effect=pts_by_path.__getitem__):
+                encode.align_dovi_rpus(Path("in.mov"), Path("out.mov"), rpu)
+            nalus = encode.split_rpu_nalus(rpu.read_bytes())
+            self.assertEqual(len(nalus), 3)
+            self.assertEqual(nalus[0], b"\x00\x00\x00\x01\x19AAA")
+            self.assertEqual(nalus[1], b"\x00\x00\x00\x01\x19AAA")
+            self.assertEqual(nalus[2], b"\x00\x00\x00\x01\x19BBB")
 
 
 if __name__ == "__main__":

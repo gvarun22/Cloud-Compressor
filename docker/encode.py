@@ -1,3 +1,4 @@
+import bisect
 import hashlib
 import json
 import re
@@ -250,6 +251,9 @@ def validate(source, result, output_info, original_tags, marker, expect_dovi=Fal
                 "{} duration changed by more than 100 ms".format(label))
 
     video, encoded = single_video(source), single_video(output_info)
+    codec_tag = encoded.get("codec_tag_string")
+    require(codec_tag in ("hvc1", "dvh1"),
+            "Unsupported Apple HEVC codec tag: {}".format(codec_tag))
     # FFmpeg bakes the source's display rotation into the encoded pixels.
     rotated = orientation(video) in (90, 270)
     dimensions = (video["width"], video["height"])
@@ -292,6 +296,63 @@ def extract_dovi_rpu(input_path, rpu_path):
     require(rpu_path.exists() and rpu_path.stat().st_size > 0, "Failed to extract Dolby Vision RPU")
 
 
+def packet_timestamps(path):
+    info = json.loads(run("ffprobe", "-v", "error", "-select_streams", "v:0",
+                          "-show_streams", "-show_packets", "-show_entries", "stream=time_base:packet=pts,dts",
+                          "-of", "json", str(path), capture=True))
+    time_base = Fraction(info["streams"][0]["time_base"])
+    pts = [float(int(pkt.get("pts", pkt.get("dts", 0))) * time_base) for pkt in info.get("packets", [])]
+    pts.sort()
+    return pts
+
+
+def split_rpu_nalus(data):
+    # Standalone dovi_tool RPU.bin files prefix each RBSP-escaped RPU with 00 00 00 01 19.
+    prefix = b"\x00\x00\x00\x01\x19"
+    if not data.startswith(prefix):
+        return []
+    return [prefix + chunk for chunk in data.split(prefix)[1:]]
+
+
+def align_dovi_rpus(input_path, encoded_path, rpu_path):
+    # FFmpeg converts VFR inputs (iPhone Auto FPS) to CFR, which can change frame count.
+    # Resample display-ordered RPUs by nearest timestamp so every encoded frame gets an RPU.
+    src_pts = packet_timestamps(input_path)
+    enc_pts = packet_timestamps(encoded_path)
+    if not enc_pts or len(src_pts) == len(enc_pts):
+        return
+    nalus = split_rpu_nalus(rpu_path.read_bytes())
+    require(nalus, "No Dolby Vision RPU units found")
+    if len(src_pts) != len(nalus):
+        src_pts = [i * (enc_pts[-1] / max(1, len(nalus) - 1)) for i in range(len(nalus))]
+
+    aligned = []
+    for timestamp in enc_pts:
+        pos = bisect.bisect_left(src_pts, timestamp)
+        if pos <= 0:
+            nearest = 0
+        elif pos >= len(src_pts):
+            nearest = len(src_pts) - 1
+        else:
+            nearest = pos if abs(src_pts[pos] - timestamp) < abs(timestamp - src_pts[pos - 1]) else pos - 1
+        aligned.append(nalus[nearest])
+    rpu_path.write_bytes(b"".join(aligned))
+
+
+def sync_keyframe_count(path):
+    info = json.loads(run("ffprobe", "-v", "error", "-select_streams", "v:0",
+                          "-show_packets", "-show_entries", "packet=flags",
+                          "-of", "json", str(path), capture=True))
+    return sum(1 for packet in info.get("packets", []) if "K" in packet.get("flags", ""))
+
+
+def verify_seekable_keyframes(path, duration):
+    keyframes = sync_keyframe_count(path)
+    min_keyframes = 2 if duration >= 3.0 else 1
+    require(keyframes >= min_keyframes,
+            "Output video lacks seekable IDR keyframes (found {} in {:.1f}s)".format(keyframes, duration))
+
+
 def inject_dovi_rpu(encoded_path, rpu_path, dv_hevc_path):
     annexb = dv_hevc_path.with_name("encoded.hevc")
     try:
@@ -325,8 +386,12 @@ def encode(input_path, output_path, crf):
         if video.get(key) not in (None, "unknown", "unspecified"):
             options.extend((flag, video[key]))
 
+    # Closed-GOP IDR keyframes every ~2s ensure MP4Box/QuickTime populate stss sync
+    # samples throughout the clip so scrubbing in Apple Photos never freezes video.
+    x265_params = ["open-gop=0", "keyint=60", "min-keyint=30"]
     if mode == "pq" and video.get("pix_fmt") in ("yuv420p10le", "yuv420p10be"):
-        options.extend(("-x265-params", "hdr-opt=1"))
+        x265_params.append("hdr-opt=1")
+    options.extend(("-x265-params", ":".join(x265_params)))
 
     rpu_path = output_path.with_suffix(".rpu.bin")
     dv_hevc_path = output_path.with_suffix(".dv.hevc")
@@ -338,16 +403,22 @@ def encode(input_path, output_path, crf):
         run("ffmpeg", "-nostdin", "-v", "warning", "-xerror",
             "-i", str(input_path), "-map", "0:v:0", "-map", "0:a?",
             "-c:v", "libx265", "-crf", crf, "-preset", "veryfast", "-tag:v", "hvc1",
-            "-pix_fmt", "yuv420p10le", *options, "-c:a", "copy", str(output_path))
+            "-pix_fmt", "yuv420p10le", *options, "-c:a", "copy",
+            "-movflags", "+faststart", str(output_path))
 
         if dovi:
             print("Injecting Dolby Vision RPU with dovi_tool", flush=True)
+            align_dovi_rpus(input_path, output_path, rpu_path)
             inject_dovi_rpu(output_path, rpu_path, dv_hevc_path)
             encoded_info = probe(output_path)
             encoded_video = single_video(encoded_info)
-            fps = encoded_video.get("avg_frame_rate") or encoded_video.get("r_frame_rate") or "30/1"
+            r_fps = encoded_video.get("r_frame_rate") or "30/1"
+            avg_fps = encoded_video.get("avg_frame_rate") or r_fps
+            r_rate = Fraction(r_fps) if r_fps not in ("0/0", "0/1") else Fraction(0)
+            avg_rate = Fraction(avg_fps) if avg_fps not in ("0/0", "0/1") else r_rate
+            fps = r_fps if (0 < r_rate <= 240 and (avg_rate == 0 or abs(r_rate - avg_rate) / avg_rate < 0.05)) else avg_fps
             if fps in ("0/0", "0/1"):
-                fps = encoded_video.get("r_frame_rate") or "30/1"
+                fps = "30/1"
             dv_profile = "8.4" if mode == "hlg" else "8.1"
             merged = output_path.with_name("merged" + output_path.suffix)
             args = ["MP4Box", "-add", "{}:fps={}:dvp={}".format(dv_hevc_path, fps, dv_profile)]
@@ -390,6 +461,7 @@ def encode(input_path, output_path, crf):
     actual = [track_signature(output_path, track) for track in mebx(final)]
     verify_metadata_tracks(expected, actual)
     validate(source, output_path, final, original_tags, marker, expect_dovi=dovi)
+    verify_seekable_keyframes(output_path, float(final["format"]["duration"]))
 
     digest = hashlib.sha256()
     with output_path.open("rb") as encoded:

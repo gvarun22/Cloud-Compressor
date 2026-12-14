@@ -68,15 +68,17 @@ def run_smoke_tests():
 
             print("SMOKE PASS {} ({})".format(mode, suffix), flush=True)
 
-        # Synthetic Dolby Vision Profile 8.4 (iPhone HLG HDR + RPU) end-to-end test.
+        # Synthetic 3-second Dolby Vision Profile 8.4 (iPhone HLG HDR + RPU) end-to-end test.
+        # 72 frames @ 24fps with keyint=60 guarantees >= 2 closed-GOP IDR sync samples in stss.
         dv_cfg = root / "dv84.json"
-        dv_cfg.write_text('{"cm_version":"V40","length":24,"level6":{"max_display_mastering_luminance":1000,"min_display_mastering_luminance":1,"max_content_light_level":1000,"max_frame_average_light_level":400}}', encoding="ascii")
+        dv_cfg.write_text('{"cm_version":"V40","length":72,"level6":{"max_display_mastering_luminance":1000,"min_display_mastering_luminance":1,"max_content_light_level":1000,"max_frame_average_light_level":400}}', encoding="ascii")
         dv_rpu = root / "dv84.rpu.bin"
         subprocess.run(["dovi_tool", "-m", "4", "generate", "-j", str(dv_cfg), "-o", str(dv_rpu)], check=True)
+        assert len(encode.split_rpu_nalus(dv_rpu.read_bytes())) == 72
         dv_base = root / "dv-base.hevc"
         subprocess.run([
             "ffmpeg", "-nostdin", "-v", "error", "-y",
-            "-f", "lavfi", "-i", "testsrc2=size=128x96:rate=24:duration=1",
+            "-f", "lavfi", "-i", "testsrc2=size=128x96:rate=24:duration=3",
             "-vf", "format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc",
             "-c:v", "libx265", "-preset", "ultrafast", "-pix_fmt", "yuv420p10le",
             "-color_primaries", "bt2020", "-color_trc", "arib-std-b67", "-colorspace", "bt2020nc",
@@ -87,7 +89,7 @@ def run_smoke_tests():
         dv_audio = root / "dv-audio.m4a"
         subprocess.run([
             "ffmpeg", "-nostdin", "-v", "error", "-y",
-            "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:a", "aac", str(dv_audio),
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=3", "-c:a", "aac", str(dv_audio),
         ], check=True)
         dv_input = root / "in-dv84.mov"
         subprocess.run([
@@ -98,8 +100,15 @@ def run_smoke_tests():
         encode.encode(dv_input, dv_output, "22")
         dv_validation = dv_output.with_suffix(".validation").read_text(encoding="ascii").split()
         assert dv_validation == ["hlg", hashlib.sha256(dv_output.read_bytes()).hexdigest()], dv_validation
-        assert encode.has_dolby_vision(dv_output, encode.single_video(encode.probe(dv_output)))
-        print("SMOKE PASS dovi-8.4 (.mov)", flush=True)
+        dv_video = encode.single_video(encode.probe(dv_output))
+        assert dv_video.get("codec_tag_string") in ("hvc1", "dvh1"), dv_video.get("codec_tag_string")
+        assert encode.has_dolby_vision(dv_output, dv_video)
+        assert encode.sync_keyframe_count(dv_output) >= 2
+        subprocess.run([
+            "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-err_detect", "explode",
+            "-ss", "2.5", "-i", str(dv_output), "-frames:v", "5", "-f", "null", "-",
+        ], check=True)
+        print("SMOKE PASS dovi-8.4 (.mov, closed-GOP seekable)", flush=True)
 
 
 if __name__ == "__main__":
