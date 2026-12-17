@@ -236,6 +236,33 @@ class EncoderValidationTests(unittest.TestCase):
             shifted_offset = struct.unpack_from(">I", patched_bytes, stco_idx + 4 + 8)[0]
             self.assertEqual(shifted_offset, 316)
 
+    def test_quicktime_4byte_zero_terminator_in_stsd_is_accepted_and_kept_at_end(self):
+        def box(kind, payload):
+            return struct.pack(">I4s", 8 + len(payload), kind) + payload
+
+        amve = struct.pack(">I4sIHH", 16, b"amve", 3140000, 15635, 16450)
+        clli = struct.pack(">I4sHH", 12, b"clli", 1000, 400)
+        hvcc = box(b"hvcC", b"\x01" * 12)
+        # Genuine iPhone QuickTime .MOVs append a 4-byte 0x00000000 terminator after extensions.
+        vse_qt = box(b"hvc1", bytes(78) + hvcc + amve + b"\x00\x00\x00\x00")
+        stsd = box(b"stsd", bytes(4) + struct.pack(">I", 1) + vse_qt)
+        stco = box(b"stco", bytes(4) + struct.pack(">II", 1, 400))
+        moov = box(b"moov", box(b"trak", box(b"mdia", box(b"minf", box(b"vmhd", bytes(12)) + box(b"stbl", stsd + stco)))))
+        mdat = box(b"mdat", b"\xbb" * 32)
+
+        with tempfile.TemporaryDirectory() as directory:
+            mov = Path(directory) / "iphone.mov"
+            mov.write_bytes(moov + mdat)
+            # Extraction must succeed despite the trailing 4-byte QuickTime zero terminator.
+            extracted = encode.extract_hdr_sample_boxes(mov)
+            self.assertEqual(extracted, {b"amve": amve})
+            # Restoring an additional box ('clli') must insert before the 4-byte terminator.
+            encode.restore_hdr_sample_boxes(mov, {b"amve": amve, b"clli": clli}, force_hvc1=True)
+            extracted_after = encode.extract_hdr_sample_boxes(mov)
+            self.assertEqual(extracted_after, {b"amve": amve, b"clli": clli})
+            raw = mov.read_bytes()
+            self.assertLess(raw.index(b"clli"), raw.index(b"stco") - 4)
+
     def test_missing_amve_or_wrong_dv84_tag_fails_validation(self):
         amve = struct.pack(">I4sIHH", 16, b"amve", 3140000, 15635, 16450)
         dv84_dvh1 = {

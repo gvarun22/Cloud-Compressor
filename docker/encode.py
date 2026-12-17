@@ -119,6 +119,28 @@ def iter_boxes_bytes(buf, start, end):
         position += size
 
 
+def parse_vse_extensions(buf, start, end):
+    # Apple QuickTime video sample descriptions ('stsd') may end with an optional
+    # 4-byte 0x00000000 terminator after the extension atoms, unlike ISOBMFF.
+    boxes = []
+    position = start
+    while position < end:
+        remaining = end - position
+        if remaining % 4 == 0 and bytes(buf[position:end]) == b"\x00" * remaining:
+            return boxes, bytes(buf[position:end])
+        require(remaining >= 8, "Truncated video sample description extension")
+        size, kind = struct.unpack_from(">I4s", buf, position)
+        header = 8
+        if size == 1:
+            require(remaining >= 16, "Truncated extended video sample description extension")
+            size = struct.unpack_from(">Q", buf, position + 8)[0]
+            header = 16
+        require(header <= size <= remaining, "Invalid video sample description extension size")
+        boxes.append((kind, position, position + header, position + size))
+        position += size
+    return boxes, b""
+
+
 def extract_hdr_sample_boxes(path):
     # Extract Apple/ISOBMFF HDR VisualSampleEntry extension boxes ('amve', 'mdcv', 'clli')
     # without reading mdat into memory (Apple TN3145).
@@ -165,7 +187,8 @@ def extract_hdr_sample_boxes(path):
                                     for _, _, vse_pay, vse_end in iter_boxes_bytes(moov, d_pay + 8, d_end):
                                         if vse_end - vse_pay < 78:
                                             break
-                                        for c_kind, c_start, _, c_end in iter_boxes_bytes(moov, vse_pay + 78, vse_end):
+                                        ext_boxes, _ = parse_vse_extensions(moov, vse_pay + 78, vse_end)
+                                        for c_kind, c_start, _, c_end in ext_boxes:
                                             if c_kind in HDR_SAMPLE_BOXES and c_kind not in found:
                                                 found[c_kind] = bytes(moov[c_start:c_end])
                                         break
@@ -213,10 +236,12 @@ def restore_hdr_sample_boxes(path, hdr_boxes, force_hvc1=False):
             if first and vse_end - vse_pay >= 78:
                 first = False
                 new_kind = b"hvc1" if (force_hvc1 and vse_kind == b"dvh1") else vse_kind
-                existing = {c_kind for c_kind, _, _, _ in iter_boxes_bytes(payload, vse_pay + 78, vse_end)}
+                ext_boxes, terminator = parse_vse_extensions(payload, vse_pay + 78, vse_end)
+                existing = {c_kind for c_kind, _, _, _ in ext_boxes}
                 extra = b"".join(hdr_boxes[tag] for tag in HDR_SAMPLE_BOXES
                                  if tag in hdr_boxes and tag not in existing)
-                entries_out.extend(pack_box(new_kind, payload[vse_pay:vse_end] + extra))
+                ext_end = vse_end - len(terminator)
+                entries_out.extend(pack_box(new_kind, payload[vse_pay:ext_end] + extra + terminator))
             else:
                 entries_out.extend(payload[vse_start:vse_end])
         return payload[:8] + bytes(entries_out)

@@ -97,9 +97,11 @@ def run_smoke_tests():
             "MP4Box", "-add", "{}:fps=24:dvp=8.4".format(dv_hevc),
             "-add", str(dv_audio), "-brand", "qt  ", "-new", str(dv_input),
         ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        # Attach Apple TN3145 16-byte 'amve' box (314 lux indoor, D65 white point) to input.
+        # Attach Apple TN3145 16-byte 'amve' box + QuickTime 4-byte 0x00000000 stsd
+        # terminator (matching genuine iPhone .MOV layout) to input.
         amve_box = struct.pack(">I4sIHH", 16, b"amve", 3140000, 15635, 16450)
-        encode.restore_hdr_sample_boxes(dv_input, {b"amve": amve_box}, force_hvc1=True)
+        encode.restore_hdr_sample_boxes(dv_input, {b"amve": amve_box + b"\x00\x00\x00\x00"}, force_hvc1=True)
+        assert encode.extract_hdr_sample_boxes(dv_input).get(b"amve") == amve_box
 
         dv_output = root / "out-dv84.mov"
         encode.encode(dv_input, dv_output, "22")
